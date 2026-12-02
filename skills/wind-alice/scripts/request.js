@@ -52,6 +52,17 @@ const WIND_TRIAL_DAY_QUOTA_SNIPPET =
 // 流里多次重复打印 / 抛错。
 let windTrialQuotaHandled = false;
 
+// 记录整轮调用中是否实际接收到 agentResult 最终结果（防止流异常中断但退出码为 0 假成功）
+let agentResultSeen = false;
+
+export function __getAgentResultSeenForTesting() {
+  return agentResultSeen;
+}
+
+export function __setAgentResultSeenForTesting(val) {
+  agentResultSeen = !!val;
+}
+
 export class WindTrialQuotaExceeded extends Error {
   constructor() {
     super("WIND_TRIAL_DAY_QUOTA");
@@ -376,6 +387,22 @@ export const KNOWN_SKILLS = [
     descEn:
       "Structured stock trading strategy reports covering position P&L, fundamentals, valuation, technical indicators, sector ecosystem, catalysts, and execution risk.",
   },
+  {
+    nameZh: "下周财经大事前瞻",
+    nameEn: "Global Financial Events Calendar (Next Week Outlook)",
+    descZh:
+      "按日期汇总主要经济体的数据发布、央行决议与市场事件，标注时间、核验状态、关注要点和来源。",
+    descEn:
+      "Produces a dated economic calendar with release times, verification status, watch points, and sources for major market events.",
+  },
+  {
+    nameZh: "大宗商品套保通",
+    nameEn: "Commodity Hedging Master",
+    descZh:
+      "评估真实商品经营敞口的套保方向、比例、保证金与资金风险，复盘历史效果和采购预算。",
+    descEn:
+      "Assesses operational commodity hedging exposure, direction, ratios, margin and funding risks, and reviews performance and procurement budgets.",
+  },
 ];
 
 function normalizeSkillName(s) {
@@ -534,6 +561,14 @@ export const SKILL_ALIAS_ENTRIES = [
   {
     nameEn: "Stock Trading Strategy",
     aliases: ["股票交易策略分析", "股票策略", "个股交易策略", "持仓策略", "股票买卖策略"],
+  },
+  {
+    nameEn: "Global Financial Events Calendar (Next Week Outlook)",
+    aliases: ["财经日历", "下周财经日历", "global financial events calendar"],
+  },
+  {
+    nameEn: "Commodity Hedging Master",
+    aliases: ["commodity-hedging-master", "商品套保", "大宗商品套保"],
   },
 ];
 
@@ -1692,20 +1727,34 @@ export function emitParsedEvents(events) {
   // 顺序无所谓，但必须都跑：正文扫描的结果只有在没有任何 PresentFiles 组件时才会用上。
   accumulateDownloadsFromPresentFiles(events);
   const values = extractAgentResultValues(events);
+  if (values.length > 0) {
+    agentResultSeen = true;
+  }
   printAgentResultValues(values);
   accumulateDownloadsFromValues(values);
 }
 
 /**
- * 扫描事件中的 `result.isError` 服务端错误，把可读文本打印到 stderr。
- * 命中任意一条即返回 true（调用方据此跳过后续 agentResult 处理并置非 0 退出码）。
- * 这类错误以 HTTP 200 + JSON-RPC `result`（而非标准 `error` 字段）形式返回，
- * 旧版只认 `error` 字段，会把这些错误当正常流静默丢弃。
+ * 扫描事件中的 `result.isError` 服务端错误以及标准 JSON-RPC `error`，把可读文本打印到 stderr。
+ * 命中任意一条即返回非 0 退出码（调用方据此跳过后续 agentResult 处理并置非 0 退出码）。
  */
 function printResultErrors(events) {
   if (!Array.isArray(events) || events.length === 0) return 0;
   let exitCode = 0;
   for (const ev of events) {
+    if (ev?.error != null) {
+      const err = ev.error;
+      const msg =
+        typeof err === "object"
+          ? err.message || JSON.stringify(err)
+          : String(err);
+      console.error(`request failed (jsonrpc error): ${msg}`);
+      if (err?.code === KEY_MISSING_CODE) {
+        dieKeyMissing();
+      }
+      exitCode = Math.max(exitCode, 1);
+      continue;
+    }
     // 用 isResultError 判定、而不是「extract 出文本才算命中」：
     // isError 为 true 但没有任何可读文案时也必须报错，否则又退回静默成功退出。
     if (!isResultError(ev)) continue;
@@ -1759,7 +1808,7 @@ function emitParsedEventsUnlessQuota(events) {
     return false;
   } catch (e) {
     if (e instanceof WindTrialQuotaExceeded) {
-      process.exitCode = 1;
+      process.exitCode = EXIT_SERVER_BLOCKED;
       return true;
     }
     throw e;
@@ -1774,7 +1823,7 @@ async function emitParsedEventsUnlessQuotaStreaming(reader, events) {
   } catch (e) {
     if (e instanceof WindTrialQuotaExceeded) {
       await reader.cancel().catch(() => {});
-      process.exitCode = 1;
+      process.exitCode = EXIT_SERVER_BLOCKED;
       return true;
     }
     throw e;
@@ -1929,6 +1978,8 @@ async function main() {
   currentSessionContextId = body?.params?.message?.contextId ?? null;
 
   const MAX_RETRIES = 10;
+  let taskCreatedOnServer = false;
+  agentResultSeen = false;
 
   try {
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -1940,8 +1991,10 @@ async function main() {
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
 
+    // 仅当服务端已成功建立任务且中途断流时，才走 tasks/resubscribe；
+    // 首请求遇到网络失败、DNS 异常或 502/500 网关错误时，服务端未创建任务，重试必须重发原始请求体。
     const requestBody =
-      attempt === 0 ? body : resubscribeBody({ params: body });
+      taskCreatedOnServer ? resubscribeBody({ params: body }) : body;
 
     let response;
     try {
@@ -1978,19 +2031,46 @@ async function main() {
       contentType.includes("text/event-stream") && response.body != null;
 
     if (useSseReader) {
+      taskCreatedOnServer = true;
       let streamError = null;
       try {
         await drainSseStream(response);
-        await downloadCollectedFiles(apiKey);
-        return;
       } catch (e) {
         streamError = e;
       }
 
-      console.error(`[stream error] ${streamError.message}`);
-      if (attempt < MAX_RETRIES) continue;
-      console.error("max retries exceeded");
-      process.exitCode = 1;
+      if (streamError) {
+        console.error(`[stream error] ${streamError.message}`);
+        if (attempt < MAX_RETRIES) continue;
+        console.error("max retries exceeded");
+        process.exitCode = 1;
+        return;
+      }
+
+      // 若流内已触发明确错误（如积分不足 exitCode=75），直接退出
+      if (process.exitCode && process.exitCode !== 0) {
+        return;
+      }
+
+      // 流正常 EOF，但整轮未收到任何 agentResult 最终结果（防止空流退出码 0 假成功）
+      if (!agentResultSeen) {
+        console.error(
+          `[stream error] SSE 流已结束，但未收到 agentResult 结果事件。`,
+        );
+        if (attempt < MAX_RETRIES) {
+          console.error(
+            `[reconnect] 尚未收到完整分析报告，将尝试重连该任务...`,
+          );
+          continue;
+        }
+        console.error(
+          "[stream error] 已达最大重试次数，仍未收到 agentResult，任务执行失败。",
+        );
+        process.exitCode = 1;
+        return;
+      }
+
+      await downloadCollectedFiles(apiKey);
       return;
     }
 
@@ -2006,7 +2086,21 @@ async function main() {
       return;
     }
 
+    taskCreatedOnServer = true;
     consumeNonStreamBody(bodyText);
+
+    if (process.exitCode && process.exitCode !== 0) {
+      return;
+    }
+
+    if (!agentResultSeen) {
+      console.error(
+        "[stream error] 响应已结束，但未收到任何有效 agentResult 结果事件。",
+      );
+      process.exitCode = 1;
+      return;
+    }
+
     await downloadCollectedFiles(apiKey);
     return;
   }

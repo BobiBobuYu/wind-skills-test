@@ -38,14 +38,14 @@ description: 调用万得 Alice Agent（A2A 协议，SSE 流式）执行指定 S
 满足任一条件就用：
 
 - 用户明确说："用 Alice 跑 / 调 / 执行 …"、"用 Wind 的 XX 技能跑 …"。
-- 用户点名 Alice 的某个专业子 Skill（如「上市公司调研问题清单」「公司一页纸」「深度研究」「期权交易策略」「有色板块深度透视」等 36 项专业技能）。
+- 用户点名 Alice 的某个专业子 Skill（如「上市公司调研问题清单」「公司一页纸」「深度研究」「期权交易策略」「有色板块深度透视」等 38 项专业技能）。
 - 用户的问题与某个 Skill 的能力高度匹配，且希望走专业链路而不是 auto 路由。
 
 不要用本技能的场景：用户只是普通金融问答、不在意走哪个子 Skill - 让 Alice 自己 auto 路由即可（不传 `--skill`）。
 
 ---
 
-## 已知支持的技能清单（共 36 项）
+## 已知支持的技能清单（共 38 项）
 
 | 序号 | 中文技能名（`nameZh`） | 英文技能名（`nameEn`） | 常用别名（`aliases`） | 功能定位简述 |
 |:---:|---|---|---|---|
@@ -85,6 +85,8 @@ description: 调用万得 Alice Agent（A2A 协议，SSE 流式）执行指定 S
 | 34 | 贵金属板块深度透视 | Precious Metals Sector Deep Dive | 贵金属分析, 贵金属, 黄金白银, 贵金属行业深度剖析 | 覆盖金、银、铂、钯四大品种的行情复盘、金银比、资金与租赁利率分析 |
 | 35 | 证券业监管政策简报 | Securities Regulatory Policy Briefing | 证券监管简报, 监管政策简报, 证券业监管政策 | 获取证监会及交易所最新监管政策法规，输出核心要点摘要与清单 |
 | 36 | 股票交易策略 | Stock Trading Strategy | 股票交易策略分析, 股票策略, 个股交易策略, 持仓策略 | 覆盖持仓盈亏、基本面估值、技术量化、行业生态与执行风控的个股策略 |
+| 37 | 下周财经大事前瞻 | Global Financial Events Calendar (Next Week Outlook) | 财经日历, 下周财经日历, global financial events calendar | 按北京时间整理关键经济数据、央行活动与市场节点 |
+| 38 | 大宗商品套保通 | Commodity Hedging Master | commodity-hedging-master, 商品套保, 大宗商品套保 | 评估商品经营敞口、套保方向、比例与资金压力，支持方案试算和历史复盘 |
 
 ---
 
