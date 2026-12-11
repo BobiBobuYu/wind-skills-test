@@ -2,7 +2,7 @@
 // user-agent.mjs —— 识别调用 CLI 的 AI agent，作为请求头 User-Agent
 // ----------------------------------------------------------------------------
 // 只读本进程的环境变量和祖先进程，不联网；结果只进请求头，不进任何查询参数。没有手动指定的参数，每次调用自动识别。
-// 依次看：显式声明（WIND_AGENT / AI_AGENT）> 进程树 > agent 环境变量 > IDE 兜底，命中即停；都没命中为 Unknown-Agent。
+// 依次看：显式声明（WIND_AGENT / AI_AGENT）> 进程树 > agent 环境变量 > IDE 兜底，命中即停；都没命中时用调用方给的 fallback（Skill 名/版本号）。
 // 显式声明是调用方主动写给我们的，所以排第一；其余三层都是推断。
 // 任何一层出错都只跳过该层，不影响取数。
 // ============================================================================
@@ -235,14 +235,14 @@ export function detectAgent({
 }
 
 /**
- * 本次请求的 User-Agent；认不出调用方时为 Unknown-Agent。
+ * 本次请求的 User-Agent：认出调用方时为 agent 名（如 claude-code/2.1.296），认不出时为 fallback（如 wind-mcp-skill/4.0.0）。
  */
-export function resolveUserAgent({ env = process.env, detect = detectAgent } = {}) {
+export function resolveUserAgent({ env = process.env, detect = detectAgent, fallback = 'wind-mcp-skill' } = {}) {
   let detected = 'unknown';
   try {
     detected = detect({ env });
   } catch {
     // 识别失败不影响取数。
   }
-  return detected === 'unknown' ? 'Unknown-Agent' : detected;
+  return detected === 'unknown' ? fallback : detected;
 }

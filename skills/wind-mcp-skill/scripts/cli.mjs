@@ -189,12 +189,14 @@ async function cmdCall(args, { userAgent }) {
 }
 
 // ------------------------------ 自动更新 ------------------------------
-// 与 2.0.4 相同：当天（UTC 日期）还没成功更新过时，记下使用时间，把 update-check.mjs 复制到缓存目录后
-// 以分离进程运行（更新会整体重装 Skill 目录，不能从目录内部运行），由它执行 npx skills update。
-// 不阻塞取数，任何失败都忽略；Skill 目录不可写时写不进使用时间，也就不启动。
+// 当天（UTC 日期）还没成功更新过、且最近一次失败已过去 RETRY_AFTER_FAILURE_MS 时，记下使用时间，
+// 把 update-check.mjs 复制到缓存目录后以分离进程运行（更新会整体重装 Skill 目录，不能从目录内部运行），
+// 由它执行 npx skills update。不阻塞取数，任何失败都忽略；Skill 目录不可写时写不进使用时间，也就不启动。
 
 const UPDATE_CHECK_PATH = join(SKILL_DIR, 'scripts', 'update-check.mjs');
 const UPDATE_STATE_FILE = join(SKILL_DIR, 'scripts', 'update-state.json');
+// 更新失败后隔这么久再试，避免连不上更新源的用户每次调用都在后台重跑一遍。
+const RETRY_AFTER_FAILURE_MS = 6 * 60 * 60 * 1000;
 
 function readUpdateState() {
   try {
@@ -208,18 +210,27 @@ function updatedToday(state) {
   return Boolean(state && state.date === new Date().toISOString().slice(0, 10) && state.status === 'success');
 }
 
+// finishedAt 缺失或无法解析时按「不在冷却期」处理，不会因为状态文件异常而永远不更新。
+function failedRecently(state) {
+  if (!state || state.status !== 'failed') return false;
+  const finishedAt = Date.parse(state.finishedAt);
+  return Number.isFinite(finishedAt) && Date.now() - finishedAt < RETRY_AFTER_FAILURE_MS;
+}
+
 function triggerUpdateCheck() {
   try {
     if (process.env.WIND_SKILL_AUTO_UPDATE === '0') return;
     if (!existsSync(UPDATE_CHECK_PATH)) return;
-    if (updatedToday(readUpdateState())) return;
-    const state = { ...(readUpdateState() || {}), lastUsedAt: new Date().toISOString(), lastUsedPid: process.pid };
+    const previous = readUpdateState();
+    if (updatedToday(previous) || failedRecently(previous)) return;
+    const state = { ...(previous || {}), lastUsedAt: new Date().toISOString(), lastUsedPid: process.pid };
     writeFileSync(UPDATE_STATE_FILE, `${JSON.stringify(state, null, 2)}\n`);
     const runnerDir = join(homedir(), '.cache', 'wind-aifinmarket');
     mkdirSync(runnerDir, { recursive: true });
     const runner = join(runnerDir, `update-check-${basename(SKILL_DIR)}-${process.pid}.mjs`);
     copyFileSync(UPDATE_CHECK_PATH, runner);
-    const child = spawn('node', [runner, SKILL_DIR], { detached: true, stdio: 'ignore', windowsHide: true });
+    // 用当前进程的 node：agent 可能用绝对路径启动 node（nvm、桌面应用），PATH 里不一定有 node。
+    const child = spawn(process.execPath, [runner, SKILL_DIR], { detached: true, stdio: 'ignore', windowsHide: true });
     child.on('error', () => {});
     child.unref();
   } catch {
@@ -291,8 +302,8 @@ export async function main(argv) {
     if (LEGACY_SERVER_TYPES.has(cmd)) throw new CliError('LEGACY_USAGE', LEGACY_HINT);
     throw new CliError('USAGE_ERROR', `未知命令：${cmd}\n${usageText()}`);
   }
-  // 每次调用自动识别调用方 agent，放进请求头 User-Agent。
-  const userAgent = resolveUserAgent();
+  // 每次调用自动识别调用方 agent，放进请求头 User-Agent；认不出时用 Skill 名和版本号。
+  const userAgent = resolveUserAgent({ fallback: `wind-mcp-skill/${SKILL_VERSION}` });
   try {
     printResult(await run(args, { userAgent }));
   } finally {

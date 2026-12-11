@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// 每日后台自动更新，逻辑与 2.0.4 线上版相同：
-//   cli.mjs 在 search / call 结束后，当天还没成功更新过时，把本文件复制到缓存目录（~/.cache/wind-aifinmarket）
-//   以分离进程运行；本脚本等 Skill 10 秒没被调用后执行 npx skills update（失败再 npx skills add 重装），
-//   结果写进 scripts/update-state.json。失败只记状态，不影响取数。
-// 与 2.0.4 的差别只有两处：兜底源换成官方仓迁移后的地址；运行结束删掉缓存目录里的副本。
+// 每日后台自动更新，主体逻辑与 2.0.4 线上版相同：
+//   cli.mjs 在 search / call 结束后，当天还没成功更新过、且不在失败后的冷却期内时，把本文件复制到缓存目录
+//   （~/.cache/wind-aifinmarket）以分离进程运行；本脚本等 Skill 10 秒没被调用后执行 npx skills update
+//   （失败再 npx skills add 重装），结果写进 scripts/update-state.json。失败只记状态，不影响取数。
+// 与 2.0.4 的差别：装在用户主目录下任一 agent 的 skills 目录都按全局安装处理（2.0.4 只认 ~/.agents/skills）；
+//   只在 update 失败时才 add 重装（2.0.4 在仓库有新提交、update 没改动文件时也重装）；
+//   兜底源换成官方仓迁移后的地址，Gitee 用 https；运行结束删掉缓存目录里的副本。
 
 import {
   closeSync,
@@ -41,9 +43,10 @@ const SKILL_DIR = process.argv[2] ? resolve(process.argv[2]) : dirname(SCRIPT_DI
 const SKILL_SCRIPTS_DIR = join(SKILL_DIR, 'scripts');
 const LOCK_FILE = join(SKILL_SCRIPTS_DIR, 'update.lock');
 const SKILL_NAME = basename(SKILL_DIR);
+// 兜底源：官方 GitHub、Gitee。Gitee 用 https，不需要用户配置 SSH Key。
 const DEFAULT_SOURCES = [
   'Wind-Alice/AliceMarket',
-  'git@gitee.com:WindAlice/AliceMarket.git',
+  'https://gitee.com/WindAlice/AliceMarket.git',
 ];
 const LOCK_STALE_MS = 30 * 60 * 1000;
 const QUIET_MS = 10 * 1000;
@@ -54,10 +57,10 @@ function normalizePath(value) {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
+// Skill 目录形如 <根>/.<agent>/skills/<name>，<根> 就是 projectRoot()。
+// <根> 是用户主目录时为全局安装（~/.agents/skills、~/.claude/skills、~/.workbuddy/skills 等），否则为项目安装。
 function updateScope() {
-  const globalRoot = normalizePath(join(homedir(), '.agents', 'skills'));
-  const skillDir = normalizePath(SKILL_DIR);
-  return skillDir.startsWith(`${globalRoot}/`) ? 'global' : 'project';
+  return normalizePath(projectRoot()) === normalizePath(homedir()) ? 'global' : 'project';
 }
 
 function projectRoot() {
@@ -443,15 +446,13 @@ function runUpdate() {
   let usedFallback = false;
   let fallbackReason = null;
 
-  if ((!attempt.ok || (attempt.ok && remoteChanged && beforeHash === hashSkillDir())) && method !== 'add') {
+  // 只有 update 失败时才用 add 重装（没有安装记录时 update 会报找不到，也走这里）。
+  // update 成功但文件没变，说明本 Skill 没有新版本（仓库里别的 Skill 有提交也会让 remoteHead 变化），不重装。
+  if (!attempt.ok && method !== 'add') {
     const fallbackCommands = fallbackAddCommands(entry);
 
     if (fallbackCommands.length > 0) {
-      fallbackReason = entry ?
-        attempt.ok ?
-        'remote changed but update did not change local files' :
-        'update failed' :
-        'lock entry missing or update did not find installed skill';
+      fallbackReason = entry ? 'update failed' : 'lock entry missing or update did not find installed skill';
       const outputs = [attempt.output].filter(Boolean);
       usedFallback = true;
 
