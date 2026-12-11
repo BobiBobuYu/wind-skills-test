@@ -1,262 +1,288 @@
 #!/usr/bin/env node
-// 每日后台自动更新。cli.mjs 在 search / call 结束后，当天还没成功更新过、且不在失败后的冷却期内时，
-// 把本文件复制到缓存目录（~/.cache/wind-aifinmarket）以分离进程运行；本脚本等 Skill 10 秒没被调用后：
-//   1. 执行 npx skills update：按安装记录更新，装回原来的 agent 目录。
-//   2. update 没做成（报失败、找不到本 Skill、或「cannot be checked automatically」，如本地文件夹来源）时，
-//      依次用安装记录的来源、官方 GitHub、官方 Gitee（https）：让 npx skills add --copy 把包下载到临时目录，
-//      检查完整后覆盖到本 Skill 所在目录（保留 config.json 和运行时文件，删掉新版没有的文件）。
-//      不直接 npx skills add 到用户目录：它会按当前运行的 agent 选目录，可能装到别处，原目录仍是旧版。
-// 结果写进 scripts/update-state.json，只记实际发生的事：命令是否成功、Skill 文件是否变化。失败不影响取数。
-// 全局 / 项目：Skill 目录往上三级是用户主目录即全局安装（~/.agents/skills、~/.claude/skills、~/.workbuddy/skills 等）。
-// 锁文件创建后即关闭，不持有句柄（Windows 上持有句柄时安装器删目录会让它卡在等待删除，读它报 EPERM）。
+// 后台自动更新 wind-mcp-skill。
+// 由 cli.mjs 以分离进程启动，运行的是复制到 ~/.cache/wind-aifinmarket 的副本（更新会替换 Skill 目录），参数是 Skill 目录。
+//
+// 流程（整台机器一把锁，已有更新在跑就直接退出）：
+//   1. 等 Skill 空闲 10 秒，最多等 5 分钟。
+//   2. npx skills update：按安装记录更新。
+//   3. 第 2 步没能更新本 Skill（报失败、找不到本 Skill、无法检查来源）时，从来源下载到临时目录，
+//      包完整且版本不低于当前就覆盖本目录。来源依次为安装记录里的地址、官方 GitHub、官方 Gitee。
+//   4. 第 2 步成功、但本目录不是 ~/.agents/skills 里 npx skills 管理的那份时（如 WorkBuddy 自己装的副本），
+//      用那份覆盖本目录。
+// 结果写进 scripts/update-state.json，只记实际发生的事；失败不影响取数。
 
 import {
-  closeSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
+  closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
+  realpathSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import {
-  createHash
-} from 'node:crypto';
-import {
-  spawnSync
-} from 'node:child_process';
-import {
-  homedir,
-  tmpdir
-} from 'node:os';
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  resolve
-} from 'node:path';
-import {
-  fileURLToPath
-} from 'node:url';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const SCRIPT_DIR = dirname(fileURLToPath(
-  import.meta.url));
+// ------------------------------ 常量 ------------------------------
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = process.argv[2] ? resolve(process.argv[2]) : dirname(SCRIPT_DIR);
-const SKILL_SCRIPTS_DIR = join(SKILL_DIR, 'scripts');
-const LOCK_FILE = join(SKILL_SCRIPTS_DIR, 'update.lock');
 const SKILL_NAME = basename(SKILL_DIR);
-// 兜底源：官方 GitHub、Gitee。Gitee 用 https，不需要用户配置 SSH Key。
-const DEFAULT_SOURCES = [
-  'Wind-Alice/AliceMarket',
-  'https://gitee.com/WindAlice/AliceMarket.git',
-];
-const LOCK_STALE_MS = 30 * 60 * 1000;
-const QUIET_MS = 10 * 1000;
-const MAX_WAIT_MS = 10 * 60 * 1000;
+const STATE_FILE = join(SKILL_DIR, 'scripts', 'update-state.json');
+const CACHE_DIR = join(homedir(), '.cache', 'wind-aifinmarket');
+const LOCK_FILE = join(CACHE_DIR, 'update.lock');
 
-function normalizePath(value) {
-  const normalized = resolve(value).replace(/\\/g, '/');
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-}
+const OFFICIAL_SOURCES = ['Wind-Alice/AliceMarket', 'https://gitee.com/WindAlice/AliceMarket.git'];
 
-// Skill 目录形如 <根>/.<agent>/skills/<name>，<根> 就是 projectRoot()。
-// <根> 是用户主目录时为全局安装（~/.agents/skills、~/.claude/skills、~/.workbuddy/skills 等），否则为项目安装。
-function updateScope() {
-  return normalizePath(projectRoot()) === normalizePath(homedir()) ? 'global' : 'project';
-}
+const QUIET_MS = 10 * 1000; // Skill 这么久没被调用才开始更新
+const MAX_WAIT_MS = 5 * 60 * 1000; // 一直在用就最多等这么久，之后记 deferred
+const COMMAND_TIMEOUT_MS = 3 * 60 * 1000; // 每条 npx 命令
+const LOCK_STALE_MS = 30 * 60 * 1000; // 大于一次更新的最长时间（5 + 3 + 3×3 分钟），超过视为上次异常退出留下的锁
 
-function projectRoot() {
-  return resolve(SKILL_DIR, '..', '..', '..');
-}
+// 不属于 Skill 包本身的文件：覆盖时保留，比较版本时不算。
+const LOCAL_FILES = new Set(['config.json', 'scripts/update-state.json']);
 
-function uniquePaths(paths) {
-  const seen = new Set();
-  const result = [];
+// npx skills 退出码为 0 也可能没有更新本 Skill，按输出判断。
+const NOT_UPDATED_OUTPUT = new RegExp([
+  'failed to (update|add|install)',
+  'No installed skills found matching',
+  'cannot be checked automatically',
+  'cannot be updated automatically',
+  'Failed to check skills from',
+].join('|'), 'i');
 
-  for (const path of paths.filter(Boolean).map((value) => resolve(value))) {
-    const key = normalizePath(path);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(path);
-  }
+// ------------------------------ 安装范围与安装记录 ------------------------------
 
-  return result;
-}
+// Skill 目录形如 <根>/.<agent>/skills/<name>。<根> 是用户主目录为全局安装，否则为项目安装，<根> 即项目根目录。
+const ROOT = resolve(SKILL_DIR, '..', '..', '..');
+const samePath = (a, b) => {
+  const norm = (p) => resolve(p).replace(/\\/g, '/');
+  return process.platform === 'win32' ? norm(a).toLowerCase() === norm(b).toLowerCase() : norm(a) === norm(b);
+};
+const IS_GLOBAL = samePath(ROOT, homedir());
 
-function projectLockCandidates() {
-  const roots = [projectRoot(), process.cwd(), process.env.INIT_CWD];
-  let current = resolve(SKILL_DIR);
-
-  while (true) {
-    roots.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-
-  return uniquePaths(
-    roots.filter(Boolean).map((root) => join(root, 'skills-lock.json')),
-  );
-}
-
-function globalLockCandidates() {
-  const xdg = process.env.XDG_STATE_HOME;
-  return uniquePaths([
-    xdg ? join(xdg, 'skills', '.skill-lock.json') : null,
-    join(homedir(), '.agents', '.skill-lock.json'),
-  ]);
-}
-
-function lockFileCandidates() {
-  const globalCandidates = globalLockCandidates();
-  const projectCandidates = projectLockCandidates();
-
-  return updateScope() === 'global' ?
-    uniquePaths([...globalCandidates, ...projectCandidates]) :
-    uniquePaths([...projectCandidates, ...globalCandidates]);
-}
-
-function readLockInfo() {
-  const candidates = lockFileCandidates();
-  let firstExistingFile = null;
-
-  for (const file of candidates) {
-    try {
-      if (!existsSync(file)) continue;
-      firstExistingFile ||= file;
-
-      const data = JSON.parse(readFileSync(file, 'utf8'));
-      const entry = data?.skills?.[SKILL_NAME] || null;
-      if (entry) return {
-        file,
-        entry,
-        candidates
-      };
-    } catch {}
-  }
-
-  return {
-    file: firstExistingFile || candidates[0] || null,
-    entry: null,
-    candidates,
-  };
-}
-
+// 只读本安装对应的那份安装记录：全局读全局的，项目读项目根目录的。
 function readLockEntry() {
-  return readLockInfo().entry;
+  const files = IS_GLOBAL
+    ? [process.env.XDG_STATE_HOME && join(process.env.XDG_STATE_HOME, 'skills', '.skill-lock.json'),
+      join(homedir(), '.agents', '.skill-lock.json')]
+    : [join(ROOT, 'skills-lock.json')];
+  for (const file of files.filter(Boolean)) {
+    try {
+      const entry = JSON.parse(readFileSync(file, 'utf8'))?.skills?.[SKILL_NAME];
+      if (entry) return { file, entry };
+    } catch {
+      // 文件不存在或不是合法 JSON：看下一个。
+    }
+  }
+  return { file: null, entry: null };
 }
 
 // 安装记录里的来源地址。本地文件夹来源在项目安装记录里是相对路径，按安装记录所在目录解析。
-function sourceUrl(entry, lockFile) {
+function sourceFromLock({ file, entry }) {
   if (!entry) return null;
   if (entry.sourceUrl) return entry.sourceUrl;
-
-  if (entry.sourceType === 'github' && /^[^/\s]+\/[^/\s]+$/.test(entry.source || '')) {
-    return `https://github.com/${entry.source}.git`;
+  const source = entry.source || '';
+  if (entry.sourceType === 'github' && /^[\w.-]+\/[\w.-]+$/.test(source)) return `https://github.com/${source}.git`;
+  if ((entry.sourceType === 'gitee' || entry.sourceType === 'git') && /^[\w.-]+\/[\w.-]+$/.test(source)) {
+    return `https://gitee.com/${source}.git`;
   }
-
-  if ((entry.sourceType === 'gitee' || entry.sourceType === 'git') && /^[^/\s]+\/[^/\s]+$/.test(entry.source || '')) {
-    return `https://gitee.com/${entry.source}.git`;
-  }
-
-  if (entry.sourceType === 'local' && entry.source && !isAbsolute(entry.source) && lockFile) {
-    return resolve(dirname(lockFile), entry.source);
-  }
-
-  return entry.source || null;
+  if (entry.sourceType === 'local' && source && !isAbsolute(source)) return resolve(dirname(file), source);
+  return source || null;
 }
 
-// 兜底下载用的来源：安装记录的来源（有的话）在前，官方 GitHub、Gitee 在后，去重。
-function fallbackSources(lock) {
+// 来源会拼进命令行：含 shell 特殊字符或以 - 开头的一律不用。
+const safeSource = (s) => typeof s === 'string' && s.length > 0 && !s.startsWith('-') && !/[&|<>^"%!`$;\r\n]/.test(s);
+
+function downloadSources(lock) {
   const seen = new Set();
-  return [sourceUrl(lock.entry, lock.file), ...DEFAULT_SOURCES].filter((source) => {
-    if (!source) return false;
-    const key = String(source).toLowerCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
+  return [sourceFromLock(lock), ...OFFICIAL_SOURCES].filter((s) => {
+    if (!safeSource(s) || seen.has(s.toLowerCase())) return false;
+    seen.add(s.toLowerCase());
     return true;
   });
 }
 
-// 只下载：在临时目录里按项目安装、只装给 universal（.agents/skills）、复制而不是软链。
-function downloadCommand(source) {
-  return ['npx', 'skills', 'add', source, '--skill', SKILL_NAME, '-y', '--copy', '-a', 'universal'];
+// ------------------------------ 执行 npx skills ------------------------------
+
+// Windows 上 npx 是 npx.cmd，要经 cmd.exe 执行：自己拼好整行并加引号，不让 Node 再转义一次。
+function runNpx(args, cwd) {
+  const win = process.platform === 'win32';
+  const quote = (a) => (/[\s"]/.test(a) ? `"${a}"` : a);
+  const [bin, argv, extra] = win
+    ? ['cmd.exe', ['/d', '/s', '/c', `"npx ${args.map(quote).join(' ')}"`], { windowsVerbatimArguments: true }]
+    : ['npx', args, {}];
+  const r = spawnSync(bin, argv, {
+    cwd, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: COMMAND_TIMEOUT_MS, windowsHide: true, ...extra,
+  });
+  const output = `${r.stdout || ''}${r.stderr || ''}`.trim();
+  const ok = r.status === 0 && !NOT_UPDATED_OUTPUT.test(output);
+  const error = ok ? null
+    : r.error ? String(r.error.message || r.error)
+      : r.status !== 0 ? `npx skills 退出码 ${r.status}` : 'npx skills 没有更新本 Skill';
+  return { command: `npx ${args.join(' ')}`, ok, error, output };
 }
 
-function updateStateFile() {
-  return join(SKILL_SCRIPTS_DIR, 'update-state.json');
+// ------------------------------ Skill 目录 ------------------------------
+
+function readVersion(dir) {
+  for (const file of ['scripts/mcp.mjs', 'scripts/cli.mjs']) {
+    try {
+      const m = readFileSync(join(dir, file), 'utf8').match(/SKILL_VERSION = '(\d+(?:\.\d+)*)'/);
+      if (m) return m[1];
+    } catch {
+      // 看下一个文件。
+    }
+  }
+  return null;
 }
 
-function todayKey() {
-  return new Date().toISOString().slice(0, 10);
+function compareVersions(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
 }
 
-function readState() {
+// 目录内容的哈希，不含 LOCAL_FILES。读不了时返回 null。
+function hashDir(dir) {
   try {
-    const stateFile = updateStateFile();
-    if (!existsSync(stateFile)) return null;
-    return JSON.parse(readFileSync(stateFile, 'utf8'));
+    const hash = createHash('sha256');
+    const files = [];
+    const walk = (d) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const full = join(d, e.name);
+        const rel = full.slice(dir.length + 1).replace(/\\/g, '/');
+        if (LOCAL_FILES.has(rel)) continue;
+        if (e.isDirectory()) walk(full);
+        else if (e.isFile()) files.push([rel, full]);
+      }
+    };
+    walk(dir);
+    files.sort(([a], [b]) => a.localeCompare(b));
+    for (const [rel, full] of files) hash.update(rel).update('\0').update(readFileSync(full)).update('\0');
+    return hash.digest('hex');
   } catch {
     return null;
   }
 }
 
-// 每天最多成功更新一次（UTC 日期）。cli.mjs 启动前已判断过，这里在拿到锁后再判断一次，防止并行启动的副本重复执行。
-function alreadyUpdatedToday() {
-  const state = readState();
-  return Boolean(state && state.date === todayKey() && state.status === 'success');
-}
+// 用 pkgDir 里的包覆盖本 Skill 目录，前提是包完整且版本不低于当前。
+// 返回 { replaced, error }：包有问题时 error 非空；版本更低或内容相同时不覆盖，replaced=false。
+// 覆盖方式和 npx skills 一样：删掉新包里没有的文件，再复制新文件；保留 LOCAL_FILES。目录是软链时写它指向的真实目录。
+function replaceSkillDir(pkgDir) {
+  const version = readVersion(pkgDir);
+  if (!existsSync(join(pkgDir, 'SKILL.md')) || !existsSync(join(pkgDir, 'scripts', 'cli.mjs')) || !version) {
+    return { replaced: false, error: `包不完整：${pkgDir}` };
+  }
+  const current = readVersion(SKILL_DIR);
+  if (current && compareVersions(version, current) < 0) return { replaced: false, error: null };
+  if (hashDir(pkgDir) === hashDir(SKILL_DIR)) return { replaced: false, error: null };
 
-function lastUsedAt() {
+  const target = realpathSync(SKILL_DIR);
+  const prune = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      const rel = full.slice(target.length + 1).replace(/\\/g, '/');
+      if (LOCAL_FILES.has(rel)) continue;
+      if (!existsSync(join(pkgDir, rel))) rmSync(full, { recursive: true, force: true });
+      else if (e.isDirectory()) prune(full);
+    }
+  };
+  const isPackageFile = (src) => !LOCAL_FILES.has(src.slice(pkgDir.length + 1).replace(/\\/g, '/'));
   try {
-    const state = readState();
-    const timestamp = new Date(state?.lastUsedAt).getTime();
-    return Number.isFinite(timestamp) ? timestamp : 0;
+    prune(target);
+    cpSync(pkgDir, target, { recursive: true, force: true, filter: isPackageFile });
+    return { replaced: true, error: null };
+  } catch (err) {
+    return { replaced: false, error: `覆盖 Skill 目录失败：${err.message}` };
+  }
+}
+
+// 从一个来源下载到临时目录（只装给 universal 即 .agents/skills，复制而非软链），再覆盖本目录。
+function updateFromSource(source) {
+  const tmp = mkdtempSync(join(tmpdir(), 'wind-skill-update-'));
+  try {
+    const run = runNpx(['skills', 'add', source, '--skill', SKILL_NAME, '-y', '--copy', '-a', 'universal'], tmp);
+    if (!run.ok) return { ...run, source };
+    const { error } = replaceSkillDir(join(tmp, '.agents', 'skills', SKILL_NAME));
+    return { ...run, source, ok: !error, error };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// ------------------------------ 更新 ------------------------------
+
+function runUpdate(lock) {
+  const before = hashDir(SKILL_DIR);
+  const outputs = [];
+
+  const args = ['skills', 'update', SKILL_NAME, '-y', IS_GLOBAL ? '-g' : '-p'];
+  let result = { ...runNpx(args, IS_GLOBAL ? homedir() : ROOT), method: 'update', source: null };
+  outputs.push(result.output);
+
+  if (result.ok && IS_GLOBAL) {
+    // 本目录不是 npx skills 管理的那份时，用那份覆盖。
+    const managed = join(homedir(), '.agents', 'skills', SKILL_NAME);
+    if (existsSync(managed) && !samePath(realpathSync(managed), realpathSync(SKILL_DIR))) {
+      const { error } = replaceSkillDir(managed);
+      result = { ...result, method: 'copy-managed', source: managed, ok: !error, error };
+    }
+  } else if (!result.ok) {
+    for (const source of downloadSources(lock)) {
+      result = { ...updateFromSource(source), method: 'download' };
+      outputs.push(`--- ${result.command} ---\n${result.output}`);
+      if (result.ok) break;
+    }
+  }
+
+  const after = hashDir(SKILL_DIR);
+  return {
+    status: result.ok ? 'success' : 'failed',
+    method: result.method,
+    source: result.source,
+    command: result.command,
+    error: result.error,
+    changed: before && after ? before !== after : null,
+    output: outputs.filter(Boolean).join('\n\n').slice(-2000),
+  };
+}
+
+// ------------------------------ 状态、锁、入口 ------------------------------
+
+function readState() {
+  try {
+    return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
   } catch {
-    return 0;
+    return null;
   }
 }
 
-function quietLongEnough() {
-  const last = lastUsedAt();
-  return last === 0 || Date.now() - last >= QUIET_MS;
+function writeState(lock, fields) {
+  const state = {
+    date: new Date().toISOString().slice(0, 10),
+    scope: IS_GLOBAL ? 'global' : 'project',
+    lockFile: lock.file,
+    lockFound: Boolean(lock.entry),
+    ...fields,
+    finishedAt: new Date().toISOString(),
+  };
+  mkdirSync(dirname(STATE_FILE), { recursive: true });
+  writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function sleep(ms) {
-  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
-}
-
-async function waitForQuietWindow() {
-  const startedAt = Date.now();
-
-  while (!quietLongEnough()) {
-    if (Date.now() - startedAt >= MAX_WAIT_MS) return false;
-    await sleep(QUIET_MS);
-  }
-
-  return true;
-}
-
+// 锁只用「文件存在」表示，创建后立即关闭。已有未过期的锁就不更新。
 function acquireLock() {
   try {
-    if (!existsSync(SKILL_SCRIPTS_DIR)) mkdirSync(SKILL_SCRIPTS_DIR, {
-      recursive: true
-    });
-
+    mkdirSync(CACHE_DIR, { recursive: true });
     try {
-      const st = statSync(LOCK_FILE);
-      if (Date.now() - st.mtimeMs > LOCK_STALE_MS) unlinkSync(LOCK_FILE);
-    } catch {}
-
-    // 只用「文件存在」当锁，创建后马上关闭：一直开着的话，Windows 上安装器删除 Skill 目录时这个文件会卡在
-    // 「等待删除」状态，之后再读它报 EPERM。
+      if (Date.now() - statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) unlinkSync(LOCK_FILE);
+    } catch {
+      // 没有锁。
+    }
     closeSync(openSync(LOCK_FILE, 'wx'));
     return true;
   } catch {
@@ -264,241 +290,59 @@ function acquireLock() {
   }
 }
 
-// 安装器重装时锁文件已随旧目录删除，这里删不到也没关系。
 function releaseLock() {
   try {
     unlinkSync(LOCK_FILE);
-  } catch {}
-}
-
-function writeState(patch) {
-  const lock = readLockInfo();
-  const stateFile = updateStateFile();
-  const state = {
-    date: todayKey(),
-    scope: updateScope(),
-    lockFile: lock.file,
-    lockFound: Boolean(lock.entry),
-    sourceType: lock.entry?.sourceType || null,
-    updatedAt: new Date().toISOString(),
-    ...patch,
-  };
-
-  mkdirSync(dirname(stateFile), {
-    recursive: true
-  });
-  writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
-}
-
-// 只比较 Skill 自身的文件；运行中产生的文件不算。
-const RUNTIME_FILES = new Set(['config.json', 'scripts/update-state.json', 'scripts/update.lock']);
-
-// 读目录失败（权限、文件正被删除等）时返回 null，状态里 changed 记为 null，不因此把更新记成失败。
-function safeHashSkillDir() {
-  try {
-    return hashSkillDir();
   } catch {
-    return null;
+    // 已不存在。
   }
 }
 
-function hashSkillDir() {
-  const hash = createHash('sha256');
-  const files = [];
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-  function walk(dir) {
-    for (const entry of readdirSync(dir, {
-        withFileTypes: true
-      })) {
-      const full = join(dir, entry.name);
-      const rel = full.slice(SKILL_DIR.length + 1).replace(/\\/g, '/');
-
-      if (RUNTIME_FILES.has(rel)) continue;
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.isFile()) {
-        files.push({
-          full,
-          rel
-        });
-      }
-    }
-  }
-
-  walk(SKILL_DIR);
-  files.sort((a, b) => a.rel.localeCompare(b.rel));
-
-  for (const file of files) {
-    hash.update(file.rel);
-    hash.update('\0');
-    hash.update(readFileSync(file.full));
-    hash.update('\0');
-  }
-
-  return hash.digest('hex');
-}
-
-// Windows 经 cmd.exe 执行时把命令拼成一行：含空格或引号的参数（如带空格的本地路径）用双引号包起来。
-function quoteForCmd(arg) {
-  return /[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
-}
-
-// npx skills 退出码 0 也可能什么都没做：输出里有失败、找不到本 Skill、无法自动检查（本地文件夹等来源）时都算没做成。
-const NOT_DONE_OUTPUT = /failed to (update|add|install)|No installed skills found matching|cannot be checked automatically/i;
-
-function runSkillCommand(command, cwd) {
-  const isWin = process.platform === 'win32';
-  const bin = isWin ? 'cmd.exe' : 'npx';
-  const args = isWin ? ['/d', '/s', '/c', command.map(quoteForCmd).join(' ')] : command.slice(1);
-  const result = spawnSync(bin, args, {
-    cwd,
-    encoding: 'utf8',
-    env: process.env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 10 * 60 * 1000,
-    windowsHide: true,
-  });
-  const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
-  const notDone = NOT_DONE_OUTPUT.test(output);
-  const ok = result.status === 0 && !notDone;
-  return {
-    command,
-    exitCode: result.status,
-    output,
-    ok,
-    error: ok ? null : result.error ? String(result.error.message || result.error)
-      : notDone ? 'npx skills reported failure or did not update this skill' : `npx skills exited with ${result.status}`,
-  };
-}
-
-// 用下载好的包覆盖本 Skill 所在目录：先删掉新版里没有的文件和目录，再复制新文件。
-// 保留 config.json 和运行时文件。目录是软链时写到它指向的真实目录（同一份被各 agent 共用）。
-function replaceSkillFiles(fromDir) {
-  const target = realpathSync(SKILL_DIR);
-
-  function prune(dir) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      const rel = full.slice(target.length + 1).replace(/\\/g, '/');
-      if (RUNTIME_FILES.has(rel)) continue;
-      if (!existsSync(join(fromDir, rel))) rmSync(full, { recursive: true, force: true });
-      else if (entry.isDirectory()) prune(full);
-    }
-  }
-
-  prune(target);
-  cpSync(fromDir, target, { recursive: true, force: true });
-}
-
-// 兜底：从一个来源下载到临时目录，包完整才覆盖。返回值和 runSkillCommand 一样，另带 source。
-function replaceFromSource(source) {
-  const tmp = mkdtempSync(join(tmpdir(), 'wind-skill-update-'));
-  try {
-    const run = runSkillCommand(downloadCommand(source), tmp);
-    if (!run.ok) return { ...run, source };
-    const pkg = join(tmp, '.agents', 'skills', SKILL_NAME);
-    if (!existsSync(join(pkg, 'SKILL.md')) || !existsSync(join(pkg, 'scripts', 'cli.mjs'))) {
-      return { ...run, source, ok: false, error: `downloaded package is incomplete: ${pkg}` };
-    }
-    replaceSkillFiles(pkg);
-    return { ...run, source };
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+// cli.mjs 每次调用都会写 lastUsedAt；等它停下 QUIET_MS 再更新，免得替换目录时 Skill 正在被调用。
+async function waitUntilQuiet() {
+  const started = Date.now();
+  for (;;) {
+    const last = Date.parse(readState()?.lastUsedAt) || 0;
+    if (Date.now() - last >= QUIET_MS) return true;
+    if (Date.now() - started >= MAX_WAIT_MS) return false;
+    await sleep(QUIET_MS);
   }
 }
 
-function runUpdate() {
-  const lock = readLockInfo();
-  const scopeCwd = updateScope() === 'global' ? homedir() : projectRoot();
-  const beforeHash = safeHashSkillDir();
-  const outputs = [];
-
-  const updateCmd = ['npx', 'skills', 'update', SKILL_NAME, '-y'];
-  if (updateScope() === 'global') updateCmd.push('-g');
-  let attempt = runSkillCommand(updateCmd, scopeCwd);
-  outputs.push(attempt.output);
-  let method = 'update';
-  let fallbackReason = null;
-  let source = null;
-
-  // update 成功（含「已是最新」）就结束；没做成才从来源下载覆盖。
-  if (!attempt.ok) {
-    fallbackReason = lock.entry ? 'update did not update this skill' : 'lock entry missing';
-    method = 'replace';
-    for (const candidate of fallbackSources(lock)) {
-      attempt = replaceFromSource(candidate);
-      outputs.push(`--- replace from ${candidate} ---\n${attempt.output}`);
-      source = candidate;
-      if (attempt.ok) break;
-    }
-  }
-
-  const afterHash = safeHashSkillDir();
-  writeState({
-    status: attempt.ok ? 'success' : 'failed',
-    finishedAt: new Date().toISOString(),
-    exitCode: attempt.exitCode ?? null,
-    method,
-    usedFallback: method === 'replace',
-    fallbackReason,
-    source,
-    command: attempt.command.join(' '),
-    error: attempt.error,
-    // 状态只记实际发生的事：命令是否成功、Skill 文件是否变化（读不了目录时为 null）。
-    changed: beforeHash && afterHash ? beforeHash !== afterHash : null,
-    beforeHash,
-    afterHash,
-    output: outputs.filter(Boolean).join('\n\n').slice(-2000),
-  });
+function updatedToday() {
+  const state = readState();
+  return Boolean(state && state.status === 'success' && state.date === new Date().toISOString().slice(0, 10));
 }
 
 async function main() {
-  if (alreadyUpdatedToday()) return;
-
   if (!acquireLock()) return;
-
+  const lock = readLockEntry();
   try {
-    if (alreadyUpdatedToday()) return;
-
-    if (!(await waitForQuietWindow())) {
-      writeState({
-        status: 'deferred',
-        finishedAt: new Date().toISOString(),
-        exitCode: null,
-        error: 'skill kept being used; update deferred after max wait',
-        changed: false,
-      });
+    if (updatedToday()) return;
+    if (!(await waitUntilQuiet())) {
+      writeState(lock, { status: 'deferred', error: 'Skill 一直在被调用，本次不更新' });
       return;
     }
-
-    writeState({
-      status: 'updating',
-      startedAt: new Date().toISOString(),
-      exitCode: null,
-      changed: false,
-    });
-    runUpdate();
+    writeState(lock, { status: 'updating' });
+    writeState(lock, runUpdate(lock));
+  } catch (err) {
+    writeState(lock, { status: 'failed', error: String(err?.message || err) });
   } finally {
     releaseLock();
   }
 }
 
-// 只删缓存目录里的副本，不动 Skill 目录里的原件。
+// 运行结束删掉缓存目录里的副本（只删副本，不删 Skill 目录里的原件）。
 function removeRunnerCopy() {
-  if (normalizePath(SCRIPT_DIR) !== normalizePath(join(homedir(), '.cache', 'wind-aifinmarket'))) return;
+  if (!samePath(SCRIPT_DIR, CACHE_DIR)) return;
   try {
     unlinkSync(fileURLToPath(import.meta.url));
-  } catch {}
+  } catch {
+    // 已不存在。
+  }
 }
 
-main().catch((err) => {
-  try {
-    writeState({
-      status: 'failed',
-      finishedAt: new Date().toISOString(),
-      exitCode: null,
-      error: String(err?.message || err),
-      changed: false,
-    });
-  } catch {}
-}).finally(removeRunnerCopy);
+// 连状态都写不进去（如 Skill 目录不可写）时没有别的办法记录，静默结束。
+main().catch(() => {}).finally(removeRunnerCopy);

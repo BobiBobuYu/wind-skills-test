@@ -99,7 +99,7 @@ function readLocalConfig() {
   }
 }
 
-// 与 2.0.4 / 3.0.0 相同的读取顺序：用户全局配置 > Skill 本地 config.json > 环境变量。
+// 读取顺序：用户全局配置 > Skill 本地 config.json > 环境变量。
 function resolveCredential() {
   const sources = [
     ['global', globalConfigFile(), () => readGlobalConfig()[CREDENTIAL_ENV]],
@@ -129,10 +129,10 @@ const SOURCE_LABELS = Object.freeze({ global: '用户全局配置', skill: 'Skil
 export const AUTH_NEXT_STEP = '请运行 node scripts/cli.mjs open-portal 打开用户页面（打不开时把输出里的网址发给用户），' +
   '请用户登录后复制 API Key；用户提供后运行 node scripts/cli.mjs setup-key <KEY> 写入，再重试原命令。';
 
-// Skill 本地 config.json 会在升级时随目录一起被安装器删掉。Key 只在这里、全局配置里没有时，复制一份到全局配置，
-// 以后升级就不会丢。写不进去时忽略，本次照常用本地的 Key。
+// Skill 本地 config.json 会在升级时随目录一起被安装器删掉。Key 只在这里时复制一份到全局配置，以后升级就不会丢。
+// 全局配置或环境变量里已有 Key 时不迁移：那是其他 Wind Skill 正在用的，不能被这里的 Key 覆盖。写不进去时忽略。
 function migrateLocalKey(found) {
-  if (found.source !== 'skill') return;
+  if (found.source !== 'skill' || process.env[CREDENTIAL_ENV]?.trim()) return;
   try {
     if (readGlobalConfig()[CREDENTIAL_ENV]?.trim()) return;
     writeGlobalKey(globalConfigFile(), found.key);
@@ -190,7 +190,6 @@ function writeGlobalKey(file, key) {
 }
 
 // setup-key：只写用户全局配置（所有 Wind Skill 共用，升级 Skill 时不会被删）。全局配置优先级最高，写入即生效。
-// Skill 本地 config.json 只读不写，兼容老版本留下的配置（见 migrateLocalKey）。
 export function writeApiKey({ key }) {
   const trimmed = String(key || '').trim();
   if (!KEY_PATTERN.test(trimmed)) throw new CliError('SETUP_ERROR', 'API Key 只能由可打印的英文字符组成，不能为空，也不能有空格、全角或不可见字符；请重新复制。');
@@ -344,7 +343,7 @@ function httpError(reply) {
   if (reply.status === 401) return new CliError('AUTH_ERROR', `API Key 无效或已过期（HTTP 401）。${AUTH_NEXT_STEP}`, extra);
   if (reply.status === 403) return new CliError('PERMISSION_DENIED', '当前账号没有权限访问（HTTP 403）。', extra);
   if (reply.status === 429) return new CliError('SERVICE_ERROR', '请求过于频繁，Wind 服务暂时拒绝了这次请求（HTTP 429）。请稍后再试。', extra);
-  // 502/503/504 多是短暂的（11-11 第五轮实测 3 次，重试或换工具都拿到了数据）。CLI 不自动重试：请求可能已经执行。
+  // 502/503/504 多是短暂的。CLI 不自动重试：请求可能已经执行。
   if ([502, 503, 504].includes(reply.status)) {
     return new CliError('SERVICE_ERROR', `Wind 服务暂时不可用（HTTP ${reply.status}）。可以过几秒重试一次，或换个工具；仍然失败就停止调用，如实告诉用户。`, extra);
   }

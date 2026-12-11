@@ -38,7 +38,7 @@ const SEARCH_TIMEOUT_MS = Number(process.env.WIND_SEARCH_TIMEOUT_MS) || 60_000;
 const CALL_TIMEOUT_MS = Number(process.env.WIND_CALL_TIMEOUT_MS) || 180_000;
 const DATA_COMMANDS = new Set(['search', 'discover', 'call']);
 
-// 2.x / 3.0.0 按 server_type 调用时用过的名字。旧会话里的 agent 可能还按旧方式调用，给出改用 search + call 的提示。
+// 按 server_type 调用的写法：给出改用 search + call 的提示。
 const LEGACY_SERVER_TYPES = new Set([
   'global_securities', 'stock_data', 'fund_data', 'index_data', 'bond_data', 'financial_docs',
   'economic_data', 'analytics_data', 'stock_research', 'fund_research', 'options_data',
@@ -77,7 +77,7 @@ function fail(err) {
 
 // 参数写法的提示：bash / zsh 用单引号包标准 JSON；PowerShell、cmd 会吃掉 JSON 里的双引号，
 // 改成外层双引号、里面的字符串用单引号。值里要带单引号时，任何 shell 都用外层双引号、单引号写成 \'。
-// 不推荐 \u0027 这类转义：agent 的工具调用参数是 JSON，\uXXXX 常在到达 shell 之前就被还原成原字符（11-10 第四轮实测）。
+// 不推荐 \u0027 这类转义：agent 的工具调用参数是 JSON，\uXXXX 常在到达 shell 之前就被还原成原字符。
 const PARAMS_HINT = `参数是一个 JSON 对象，用单引号包起来写在工具名后面：'{"windCodes":["600519.SH"]}'。` +
   `在 Windows 的 PowerShell 或 cmd 里双引号会被吃掉，改成外层双引号、里面的字符串用单引号："{'windCodes':['600519.SH']}"。` +
   `值里要带单引号时，任何 shell 都用外层双引号的写法，单引号写成 \\'。`;
@@ -242,21 +242,13 @@ function triggerUpdateCheck() {
 
 // ------------------------------ 其他命令 ------------------------------
 
-// Key 只写用户全局配置。老版本文档里的 --scope global 仍接受；--scope skill 不再支持：
-// Skill 目录在升级时会被整体删除重装，写在里面的 Key 会丢。
+// Key 只写用户全局配置（Skill 目录升级时会被整体替换，写在里面会丢）。接受 --scope global，其他参数报错；报错不回显参数，免得带出 Key。
 async function cmdSetupKey([key, ...flags]) {
   if (!key || key.startsWith('--')) {
     throw new CliError('USAGE_ERROR', '用法：setup-key <KEY>。写入用户全局配置，所有 Wind Skill 共用，升级 Skill 时不会丢。');
   }
-  for (let i = 0; i < flags.length; i++) {
-    const flag = flags[i];
-    const m = flag.match(/^--scope(?:=(.*))?$/);
-    const scope = m ? (m[1] !== undefined ? m[1] : flags[++i]) : null;
-    if (scope !== 'global') {
-      const got = m && m[1] === undefined ? `${flag} ${scope ?? ''}`.trim() : flag;
-      throw new CliError('USAGE_ERROR', `setup-key 只接受 <KEY> 一个参数（收到 ${got}）。Key 一律写入用户全局配置，升级 Skill 时不会丢；请运行 setup-key <KEY>。`);
-    }
-  }
+  const extra = flags.join(' ').replace(/^--scope(=|\s+)global$/, '');
+  if (extra) throw new CliError('USAGE_ERROR', 'setup-key 只接受一个参数 <KEY>，Key 一律写入用户全局配置。请运行 setup-key <KEY>。');
   return writeApiKey({ key });
 }
 
@@ -266,7 +258,7 @@ function legacyCommand() {
 
 const COMMANDS = {
   search: cmdSearch,
-  discover: cmdSearch, // wind-one-mcp-skill 用过的名字，保留兼容，不写进文档
+  discover: cmdSearch, // search 的别名，不写进文档
   call: cmdCall,
   'setup-key': cmdSetupKey,
   'open-portal': () => openDeveloperPortal(),
