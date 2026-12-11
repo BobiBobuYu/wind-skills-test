@@ -7,9 +7,9 @@
 //   2. npx skills update：按安装记录更新。
 //   3. 第 2 步没能更新本 Skill（报失败、找不到本 Skill、无法检查来源）时，从来源下载到临时目录，
 //      包完整且版本不低于当前就覆盖本目录。来源依次为安装记录里的地址、官方 GitHub、官方 Gitee。
-//   4. 第 2 步成功、但本目录不是 ~/.agents/skills 里 npx skills 管理的那份时（如 WorkBuddy 自己装的副本），
-//      用那份覆盖本目录。
-// 结果写进 scripts/update-state.json，只记实际发生的事；失败不影响取数。
+//   4. 第 2 步成功、但本目录不是 <根>/.agents/skills 里 npx skills 管理的那份时，用那份覆盖本目录。
+//      npx skills 按当前运行的 agent 决定写到哪里，可能只更新了那份；WorkBuddy 自己装的副本也属于这种情况。
+// 更新前后保留本目录的 config.json。结果写进 scripts/update-state.json，只记实际发生的事；失败不影响取数。
 
 import {
   closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
@@ -219,19 +219,23 @@ function updateFromSource(source) {
 function runUpdate(lock) {
   const before = hashDir(SKILL_DIR);
   const outputs = [];
+  // npx skills 重装时会删掉整个 Skill 目录，config.json（可能存着 Key）也会被删，更新完写回。
+  const configFile = join(SKILL_DIR, 'config.json');
+  const savedConfig = existsSync(configFile) ? readFileSync(configFile) : null;
 
   const args = ['skills', 'update', SKILL_NAME, '-y', IS_GLOBAL ? '-g' : '-p'];
   let result = { ...runNpx(args, IS_GLOBAL ? homedir() : ROOT), method: 'update', source: null };
   outputs.push(result.output);
 
-  if (result.ok && IS_GLOBAL) {
-    // 本目录不是 npx skills 管理的那份时，用那份覆盖。
-    const managed = join(homedir(), '.agents', 'skills', SKILL_NAME);
+  if (result.ok) {
+    // npx skills 按当前运行的 agent 决定写到哪里，可能只更新了 <根>/.agents/skills 那份。
+    // 那份不是本目录时，用它覆盖本目录（版本不低于本目录才覆盖）。
+    const managed = join(ROOT, '.agents', 'skills', SKILL_NAME);
     if (existsSync(managed) && !samePath(realpathSync(managed), realpathSync(SKILL_DIR))) {
       const { error } = replaceSkillDir(managed);
       result = { ...result, method: 'copy-managed', source: managed, ok: !error, error };
     }
-  } else if (!result.ok) {
+  } else {
     for (const source of downloadSources(lock)) {
       result = { ...updateFromSource(source), method: 'download' };
       outputs.push(`--- ${result.command} ---\n${result.output}`);
@@ -239,6 +243,7 @@ function runUpdate(lock) {
     }
   }
 
+  if (savedConfig && !existsSync(configFile)) writeFileSync(configFile, savedConfig, { mode: 0o600 });
   const after = hashDir(SKILL_DIR);
   return {
     status: result.ok ? 'success' : 'failed',
