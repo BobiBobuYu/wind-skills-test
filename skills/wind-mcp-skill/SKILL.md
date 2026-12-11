@@ -52,7 +52,7 @@ node scripts/cli.mjs call stock_get_realtime_analysis '{"windCode":"600519.SH"}'
 - 参数值和 search 的问题里尽量不带单引号、双引号和 `$`，标的写代码或中文名，如穆迪写 `MCO.N` 或「穆迪」。一定要带单引号时，任何 shell 都用外层双引号的写法，单引号写成 `\'`：
 
   ```
-  node scripts/cli.mjs call general_query_data "{'question':'Moody\'s 最近 5 个交易日收盘价'}"
+  node scripts/cli.mjs call securities_entities_lookup "{'keyword':'Moody\'s'}"
   ```
 
 - 中文直接写。参数里的中文被执行器改成 `?` 或乱码时（如报错里回显的参数），把中文写成 `\uXXXX` 再试，如「贵州茅台」写成 `\u8d35\u5dde\u8305\u53f0`；search 的问题也可以这样写。
