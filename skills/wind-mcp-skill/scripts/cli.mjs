@@ -196,7 +196,7 @@ async function cmdCall(args, { userAgent }) {
 const UPDATE_CHECK_PATH = join(SKILL_DIR, 'scripts', 'update-check.mjs');
 const UPDATE_STATE_FILE = join(SKILL_DIR, 'scripts', 'update-state.json');
 // 更新失败后隔这么久再试，避免连不上更新源的用户每次调用都在后台重跑一遍。
-const RETRY_AFTER_FAILURE_MS = 6 * 60 * 60 * 1000; // canary-marker
+const RETRY_AFTER_FAILURE_MS = 6 * 60 * 60 * 1000; // canary-marker2
 
 function readUpdateState() {
   try {
