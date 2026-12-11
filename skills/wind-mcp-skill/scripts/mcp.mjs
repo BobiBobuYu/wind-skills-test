@@ -125,13 +125,39 @@ export function credentialSummary() {
 const KEY_PATTERN = /^[\x21-\x7e]+$/;
 const SOURCE_LABELS = Object.freeze({ global: '用户全局配置', skill: 'Skill 本地 config.json', env: `环境变量 ${CREDENTIAL_ENV}` });
 
+// 所有认证失败都附上这段下一步，agent 不用回头查 SKILL.md 也能带用户重新配置 Key。
+export const AUTH_NEXT_STEP = '请运行 node scripts/cli.mjs open-portal 打开用户页面（打不开时把输出里的网址发给用户），' +
+  '请用户登录后复制 API Key；用户提供后运行 node scripts/cli.mjs setup-key <KEY> 写入，再重试原命令。';
+
+// Skill 本地 config.json 会在升级时随目录一起被安装器删掉。Key 只在这里、全局配置里没有时，复制一份到全局配置，
+// 以后升级就不会丢。写不进去时忽略，本次照常用本地的 Key。
+function migrateLocalKey(found) {
+  if (found.source !== 'skill') return;
+  try {
+    if (readGlobalConfig()[CREDENTIAL_ENV]?.trim()) return;
+    writeGlobalKey(globalConfigFile(), found.key);
+  } catch {
+    // 尽力而为。
+  }
+}
+
 function getApiKey() {
   const found = resolveCredential();
-  if (!found) throw new CliError('AUTH_ERROR', `未配置 API Key（已检查：用户全局配置、Skill 本地配置、环境变量 ${CREDENTIAL_ENV}）。`);
+  if (!found) throw new CliError('AUTH_ERROR', `未配置 API Key（已检查：用户全局配置、Skill 本地配置、环境变量 ${CREDENTIAL_ENV}）。${AUTH_NEXT_STEP}`);
   if (!KEY_PATTERN.test(found.key)) {
-    throw new CliError('AUTH_ERROR', `${SOURCE_LABELS[found.source]}里的 API Key 含有空格、全角或不可见字符，可能是复制时带进来的（${found.location}）。`);
+    throw new CliError('AUTH_ERROR', `${SOURCE_LABELS[found.source]}里的 API Key 含有空格、全角或不可见字符，可能是复制时带进来的（${found.location}）。${AUTH_NEXT_STEP}`);
   }
+  migrateLocalKey(found);
   return found;
+}
+
+// 把文本里出现的当前 API Key 换成脱敏形式。cli.mjs 输出任何内容前都经过这里，
+// 保证 Wind 报错正文、回显等任何字段都不会把完整 Key 带到输出里。
+export function redactKey(text) {
+  if (typeof text !== 'string') return text;
+  const key = resolveCredential()?.key;
+  if (!key || key.length < 8) return text;
+  return text.split(key).join(maskKey(key));
 }
 
 // writeFileSync 的 mode 只在新建文件时生效；文件已存在时要显式收紧成仅本人可读写。
@@ -150,41 +176,18 @@ function writeGlobalKey(file, key) {
   restrictPermissions(file);
 }
 
-function writeLocalKey(file, key) {
-  let cfg = {};
-  if (existsSync(file)) {
-    try {
-      cfg = JSON.parse(stripBom(readFileSync(file, 'utf8')));
-    } catch (err) {
-      throw new CliError('SETUP_ERROR', `本地配置不是合法 JSON，已保留原文件未覆盖：${file}（${err.message}）`);
-    }
-  }
-  writeFileSync(file, JSON.stringify({ ...cfg, wind_api_key: key }, null, 2) + '\n', { mode: 0o600 });
-  restrictPermissions(file);
-}
-
-// setup-key：scope=global 写用户全局配置（所有 Wind Skill 共用），scope=skill 写本 Skill 的 config.json。
-export function writeApiKey({ key, scope }) {
+// setup-key：只写用户全局配置（所有 Wind Skill 共用，升级 Skill 时不会被删）。全局配置优先级最高，写入即生效。
+// Skill 本地 config.json 只读不写，兼容老版本留下的配置（见 migrateLocalKey）。
+export function writeApiKey({ key }) {
   const trimmed = String(key || '').trim();
   if (!KEY_PATTERN.test(trimmed)) throw new CliError('SETUP_ERROR', 'API Key 只能由可打印的英文字符组成，不能为空，也不能有空格、全角或不可见字符；请重新复制。');
-  const file = scope === 'global' ? globalConfigFile() : localConfigFile();
+  const file = globalConfigFile();
   try {
-    if (scope === 'global') writeGlobalKey(file, trimmed);
-    else writeLocalKey(file, trimmed);
+    writeGlobalKey(file, trimmed);
   } catch (err) {
-    if (err instanceof CliError) throw err;
-    throw new CliError('SETUP_ERROR', `API Key 写入失败（scope=${scope}，path=${file}）：${err.message}`);
+    throw new CliError('SETUP_ERROR', `API Key 写入失败（${file}）：${err.message}`);
   }
-  const result = { ok: true, scope, path: file, key_masked: maskKey(trimmed), next: '重试原来的 search 或 call 命令' };
-  // 写进 Skill 本地配置时，全局配置里的旧 Key 优先级更高，会把这次写的盖住。
-  const effective = resolveCredential();
-  if (effective && effective.source !== scope) {
-    result.effective_source = effective.source;
-    result.warning = `已写入，但当前生效的是${SOURCE_LABELS[effective.source]}里的 Key（${maskKey(effective.key)}），它的优先级更高。` +
-      '要让这次的 Key 生效，运行 setup-key <KEY>（默认写入用户全局配置）。';
-    result.next = '先按 warning 处理，再重试原来的命令';
-  }
-  return result;
+  return { ok: true, path: file, key_masked: maskKey(trimmed), next: '重试原来的 search 或 call 命令' };
 }
 
 export async function openDeveloperPortal() {
@@ -247,11 +250,17 @@ async function readRpcResponse(resp, id) {
   if (!contentType.includes('text/event-stream')) {
     const text = await resp.text();
     if (text.length > MAX_RESPONSE_BYTES) throw new CliError('SERVICE_ERROR', '返回内容超过 32MB，请缩小查询范围。');
+    let message;
     try {
-      return JSON.parse(text);
+      message = JSON.parse(text);
     } catch {
       throw new CliError('SERVICE_ERROR', `Wind 返回的内容无法解析（HTTP ${resp.status}）：${text.slice(0, 300)}`);
     }
+    // 和事件流一样只认本次请求的 id。JSON-RPC 规定请求无法解析时错误回复的 id 为 null，这种交给 callGatewayTool 按错误处理。
+    if (message?.id !== id && !(message?.id === null && message?.error)) {
+      throw new CliError('SERVICE_ERROR', 'Wind 返回的结果不属于本次请求（请求 ID 不一致），已丢弃。请重试一次。');
+    }
+    return message;
   }
   const reader = resp.body?.getReader();
   if (!reader) throw new CliError('SERVICE_ERROR', 'Wind 返回了空的事件流。');
@@ -319,7 +328,7 @@ function httpError(reply) {
   // 401/403 常返回整页 HTML，对 agent 没有信息量，不放进输出。
   const raw = (reply.body || '').trim();
   const extra = { status: reply.status, ...(raw && !raw.startsWith('<') ? { body: raw.slice(0, 1000) } : {}) };
-  if (reply.status === 401) return new CliError('AUTH_ERROR', 'API Key 无效或已过期（HTTP 401）。', extra);
+  if (reply.status === 401) return new CliError('AUTH_ERROR', `API Key 无效或已过期（HTTP 401）。${AUTH_NEXT_STEP}`, extra);
   if (reply.status === 403) return new CliError('PERMISSION_DENIED', '当前账号没有权限访问（HTTP 403）。', extra);
   if (reply.status === 429) return new CliError('SERVICE_ERROR', '请求过于频繁，Wind 服务暂时拒绝了这次请求（HTTP 429）。请稍后再试。', extra);
   // 502/503/504 多是短暂的（11-11 第五轮实测 3 次，重试或换工具都拿到了数据）。CLI 不自动重试：请求可能已经执行。
@@ -363,7 +372,9 @@ export function interpretResult(result) {
   if (result?.isError === true) {
     const sc = result.structuredContent && typeof result.structuredContent === 'object' ? result.structuredContent : {};
     const status = Number(sc.code) || null;
-    const message = texts.join('\n') || sc.message || 'Wind 工具返回错误，未给出原因。';
+    const original = texts.join('\n') || sc.message || 'Wind 工具返回错误，未给出原因。';
+    // 401：Wind 原文之后接上本 Skill 的配置步骤（原文只说去官网重新生成，没说怎么写回 Skill）。
+    const message = status === 401 ? `${original}${AUTH_NEXT_STEP}` : original;
     throw new CliError(STATUS_CODES[status] || 'TOOL_ERROR', message, { status });
   }
   if (texts.length > 0) return texts.join('\n');

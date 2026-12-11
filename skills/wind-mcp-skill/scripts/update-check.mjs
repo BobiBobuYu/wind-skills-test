@@ -5,7 +5,8 @@
 //   （失败再 npx skills add 重装），结果写进 scripts/update-state.json。失败只记状态，不影响取数。
 // 与 2.0.4 的差别：装在用户主目录下任一 agent 的 skills 目录都按全局安装处理（2.0.4 只认 ~/.agents/skills）；
 //   只在 update 失败时才 add 重装（2.0.4 在仓库有新提交、update 没改动文件时也重装）；
-//   兜底源换成官方仓迁移后的地址，Gitee 用 https；运行结束删掉缓存目录里的副本。
+//   不再记录和比较远端提交（不需要 git），状态只记命令是否成功、文件是否变化；
+//   锁文件创建后即关闭，不持有句柄；兜底源换成官方仓迁移后的地址，Gitee 用 https；运行结束删掉缓存目录里的副本。
 
 import {
   closeSync,
@@ -182,27 +183,6 @@ function updateEnv() {
   };
 }
 
-function remoteHead(entry) {
-  const source = sourceUrl(entry);
-  if (!source) return null;
-
-  try {
-    const result = spawnSync('git', ['ls-remote', source, 'HEAD'], {
-      encoding: 'utf8',
-      env: updateEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 60 * 1000,
-      windowsHide: true,
-    });
-
-    if (result.status !== 0) return null;
-    const head = (result.stdout || '').trim().split(/\s+/)[0];
-    return /^[0-9a-f]{40}$/i.test(head) ? head : null;
-  } catch {
-    return null;
-  }
-}
-
 function addCommandForSource(source) {
   if (!source) return null;
 
@@ -270,15 +250,10 @@ function readState() {
   }
 }
 
+// 每天最多成功更新一次（UTC 日期）。cli.mjs 启动前已判断过，这里在拿到锁后再判断一次，防止并行启动的副本重复执行。
 function alreadyUpdatedToday() {
   const state = readState();
-  if (!state || state.date !== todayKey() || state.status !== 'success') return false;
-
-  const entry = readLockEntry();
-  if (!entry || isGiteeSource(entry)) return true;
-
-  const head = remoteHead(entry);
-  return !head || head === state.lastAppliedRemoteHead;
+  return Boolean(state && state.date === todayKey() && state.status === 'success');
 }
 
 function lastUsedAt() {
@@ -322,17 +297,17 @@ function acquireLock() {
       if (Date.now() - st.mtimeMs > LOCK_STALE_MS) unlinkSync(LOCK_FILE);
     } catch {}
 
-    return openSync(LOCK_FILE, 'wx');
+    // 只用「文件存在」当锁，创建后马上关闭：一直开着的话，Windows 上安装器删除 Skill 目录时这个文件会卡在
+    // 「等待删除」状态，之后再读它报 EPERM。
+    closeSync(openSync(LOCK_FILE, 'wx'));
+    return true;
   } catch {
-    return null;
+    return false;
   }
 }
 
-function releaseLock(fd) {
-  try {
-    if (fd !== null) closeSync(fd);
-  } catch {}
-
+// 安装器重装时锁文件已随旧目录删除，这里删不到也没关系。
+function releaseLock() {
   try {
     unlinkSync(LOCK_FILE);
   } catch {}
@@ -364,6 +339,18 @@ function writeState(patch) {
   writeFileSync(stateFile, `${JSON.stringify(state, null, 2)}\n`);
 }
 
+// 只比较 Skill 自身的文件；运行中产生的文件不算。
+const RUNTIME_FILES = new Set(['config.json', 'scripts/update-state.json', 'scripts/update.lock']);
+
+// 读目录失败（权限、文件正被删除等）时返回 null，状态里 changed 记为 null，不因此把更新记成失败。
+function safeHashSkillDir() {
+  try {
+    return hashSkillDir();
+  } catch {
+    return null;
+  }
+}
+
 function hashSkillDir() {
   const hash = createHash('sha256');
   const files = [];
@@ -375,7 +362,7 @@ function hashSkillDir() {
       const full = join(dir, entry.name);
       const rel = full.slice(SKILL_DIR.length + 1).replace(/\\/g, '/');
 
-      if (rel === 'config.json' || rel === 'scripts/update-state.json') continue;
+      if (RUNTIME_FILES.has(rel)) continue;
       if (entry.isDirectory()) {
         walk(full);
       } else if (entry.isFile()) {
@@ -438,16 +425,13 @@ function runUpdate() {
     method,
     sourceType
   } = commandForUpdate();
-  const state = readState();
-  const beforeRemoteHead = remoteHead(entry);
-  const remoteChanged = Boolean(beforeRemoteHead && beforeRemoteHead !== state?.lastAppliedRemoteHead);
-  const beforeHash = hashSkillDir();
+  const beforeHash = safeHashSkillDir();
   let attempt = runSkillCommand(command, method);
   let usedFallback = false;
   let fallbackReason = null;
 
   // 只有 update 失败时才用 add 重装（没有安装记录时 update 会报找不到，也走这里）。
-  // update 成功但文件没变，说明本 Skill 没有新版本（仓库里别的 Skill 有提交也会让 remoteHead 变化），不重装。
+  // update 成功但文件没变，说明本 Skill 没有新版本，不重装。
   if (!attempt.ok && method !== 'add') {
     const fallbackCommands = fallbackAddCommands(entry);
 
@@ -469,7 +453,7 @@ function runUpdate() {
     }
   }
 
-  const afterHash = hashSkillDir();
+  const afterHash = safeHashSkillDir();
 
   writeState({
     status: attempt.ok ? 'success' : 'failed',
@@ -481,12 +465,8 @@ function runUpdate() {
     sourceType,
     command: attempt.command.join(' '),
     error: attempt.error,
-    remoteHead: beforeRemoteHead,
-    remoteChanged,
-    lastAppliedRemoteHead: attempt.ok ?
-      beforeRemoteHead || state?.lastAppliedRemoteHead || null :
-      state?.lastAppliedRemoteHead || null,
-    changed: beforeHash !== afterHash,
+    // 状态只记实际发生的事：命令是否成功、Skill 文件是否变化（读不了目录时为 null）。
+    changed: beforeHash && afterHash ? beforeHash !== afterHash : null,
     beforeHash,
     afterHash,
     output: attempt.output.slice(-2000),
@@ -496,8 +476,7 @@ function runUpdate() {
 async function main() {
   if (alreadyUpdatedToday()) return;
 
-  const fd = acquireLock();
-  if (fd === null) return;
+  if (!acquireLock()) return;
 
   try {
     if (alreadyUpdatedToday()) return;
@@ -521,7 +500,7 @@ async function main() {
     });
     runUpdate();
   } finally {
-    releaseLock(fd);
+    releaseLock();
   }
 }
 

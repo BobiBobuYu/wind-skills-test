@@ -27,7 +27,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CALL_TOOL, CliError, SEARCH_TOOL, SKILL_DIR, SKILL_VERSION,
-  callGatewayTool, credentialSummary, interpretResult, openDeveloperPortal, writeApiKey,
+  callGatewayTool, credentialSummary, interpretResult, openDeveloperPortal, redactKey, writeApiKey,
 } from './mcp.mjs';
 import { resolveUserAgent } from './user-agent.mjs';
 
@@ -50,8 +50,10 @@ const LEGACY_HINT = `wind-mcp-skill 已更新到 ${SKILL_VERSION}：不再按 se
 
 // ------------------------------ 输出 ------------------------------
 
+// 所有输出都从这里走：先把完整 API Key 换成脱敏形式，再写 stdout。
 function writeLine(text) {
-  process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+  const safe = redactKey(text);
+  process.stdout.write(safe.endsWith('\n') ? safe : `${safe}\n`);
 }
 
 // search / call 的结果是 Wind 返回的原文，照原样输出；其他命令的结果是对象，转成一行 JSON。
@@ -240,18 +242,22 @@ function triggerUpdateCheck() {
 
 // ------------------------------ 其他命令 ------------------------------
 
+// Key 只写用户全局配置。老版本文档里的 --scope global 仍接受；--scope skill 不再支持：
+// Skill 目录在升级时会被整体删除重装，写在里面的 Key 会丢。
 async function cmdSetupKey([key, ...flags]) {
   if (!key || key.startsWith('--')) {
-    throw new CliError('USAGE_ERROR', '用法：setup-key <KEY> [--scope global|skill]。默认 global，写入用户全局配置，所有 Wind Skill 共用。');
+    throw new CliError('USAGE_ERROR', '用法：setup-key <KEY>。写入用户全局配置，所有 Wind Skill 共用，升级 Skill 时不会丢。');
   }
-  let scope = 'global';
   for (let i = 0; i < flags.length; i++) {
-    const m = flags[i].match(/^--scope(?:=(.*))?$/);
-    if (!m) throw new CliError('USAGE_ERROR', `setup-key 不支持 ${flags[i]}`);
-    scope = m[1] !== undefined ? m[1] : flags[++i];
+    const flag = flags[i];
+    const m = flag.match(/^--scope(?:=(.*))?$/);
+    const scope = m ? (m[1] !== undefined ? m[1] : flags[++i]) : null;
+    if (scope !== 'global') {
+      const got = m && m[1] === undefined ? `${flag} ${scope ?? ''}`.trim() : flag;
+      throw new CliError('USAGE_ERROR', `setup-key 只接受 <KEY> 一个参数（收到 ${got}）。Key 一律写入用户全局配置，升级 Skill 时不会丢；请运行 setup-key <KEY>。`);
+    }
   }
-  if (!['global', 'skill'].includes(scope)) throw new CliError('USAGE_ERROR', `--scope 只能是 global 或 skill，收到 ${scope}`);
-  return writeApiKey({ key, scope });
+  return writeApiKey({ key });
 }
 
 function legacyCommand() {
@@ -279,7 +285,7 @@ function usageText() {
     '',
     'API Key：',
     '  node scripts/cli.mjs open-portal                            打开用户页面获取 API Key',
-    '  node scripts/cli.mjs setup-key <KEY> [--scope global|skill] 写入 API Key（默认 global）',
+    '  node scripts/cli.mjs setup-key <KEY>                        写入 API Key（用户全局配置，所有 Wind Skill 共用）',
     '',
     '失败时退出码 1，输出 {"ok":false,"code","message"}：message 写明原因和建议。',
     '环境变量：WIND_API_KEY、WIND_SKILL_AUTO_UPDATE=0（关闭自动更新）',
