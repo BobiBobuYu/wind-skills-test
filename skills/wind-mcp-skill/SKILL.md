@@ -28,7 +28,7 @@ node scripts/cli.mjs search "贵州茅台最新股价多少"
 ## 第 2 步：call 取数
 
 ```bash
-node scripts/cli.mjs call securities_get_price '{"windCodes":["600519.SH","000858.SZ"]}'
+node scripts/cli.mjs call stock_get_realtime_analysis '{"windCode":"600519.SH"}'
 ```
 
 工具名后面跟一个 JSON 对象，就是这个工具的参数。
@@ -38,6 +38,7 @@ node scripts/cli.mjs call securities_get_price '{"windCodes":["600519.SH","00085
 - 工具名原样取自 search 结果的 `toolName`。
 - 参数严格按该工具 `params` 的定义填写：先读完每个参数的描述，再按其中的类型、格式、约束和默认值填（如 `integer` 写不带引号的数字，`array` 写成数组，有 `enum` 的原样选一个）；`required` 里的必须填，其余按需要填，用不到的省略。
 - 参数是数组的，多个标的放进同一个数组一次查完；只收一个标的的，每个标的各调一次。工具没有参数（`params` 里 `properties` 为空）时，只写工具名，后面不跟 JSON；写 `'{}'` 也可以。
+- 标的代码拿不准时不要凭记忆拼写，先查出代码再取数，如 `node scripts/cli.mjs call securities_entities_lookup '{"keyword":"伯克希尔"}'`，从返回的候选里选对应的代码。
 
 ### 命令行怎么写
 
@@ -45,7 +46,7 @@ node scripts/cli.mjs call securities_get_price '{"windCodes":["600519.SH","00085
 - Windows 的 PowerShell 和 cmd 会吃掉 JSON 里的双引号，改成外层双引号、里面的字符串用单引号：
 
   ```powershell
-  node scripts/cli.mjs call securities_get_price "{'windCodes':['600519.SH']}"
+  node scripts/cli.mjs call stock_get_realtime_analysis "{'windCode':'600519.SH'}"
   ```
 
 - 参数值和 search 的问题里尽量不带单引号、双引号和 `$`，标的写代码或中文名，如穆迪写 `MCO.N` 或「穆迪」。一定要带单引号时，任何 shell 都用外层双引号的写法，单引号写成 `\'`：

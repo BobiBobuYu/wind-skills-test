@@ -23,7 +23,7 @@ const PROCESS_NAMES = new Map(Object.entries({
   auggie: 'augment',
   qwen: 'qwen-code',
   iflow: 'iflow-cli',
-  kimi: 'kimi-cli',
+  kimi: 'kimi-code',
   kimi_code: 'kimi-code',
   codebuddy: 'codebuddy',
   qodercli: 'qoder',
@@ -35,6 +35,8 @@ const PROCESS_NAMES = new Map(Object.entries({
   crush: 'crush',
   droid: 'droid',
   cline: 'cline',
+  zcode: 'zcode',
+  mcode: 'minimax-code',
 }));
 
 // node 直接跑包内入口（进程名是 node、脚本名是 index / cli）时，按脚本路径里的 npm 包名识别。
@@ -42,11 +44,14 @@ const PACKAGE_PATHS = Object.freeze([
   ['/@anthropic-ai/claude-code/', 'claude-code'],
   ['/@openai/codex/', 'codex'],
   ['/@google/gemini-cli/', 'gemini-cli'],
+  ['/@minimax-ai/code/', 'minimax-code'],
+  ['/@moonshot-ai/kimi-code/', 'kimi-code'],
 ]);
 
 // agent 注入子进程的环境变量，按顺序判断。`KEY` 表示非空即命中，`KEY=value` 表示必须等于该值。
 // 取自 @vercel/detect-agent 1.2.7（CODEX_SANDBOX_NETWORK_DISABLED 取自 Codex 文档）。IDE 变量（CURSOR_TRACE_ID 等）
 // 放到最后一层，否则在 Cursor 终端里跑的 Claude Code 会被算成 cursor。
+// ZCODE_SESSION_ID 取自 ZCode 源码：它的 Bash 工具给每条命令都设，Windows 上也一样。
 const ENV_RULES = Object.freeze([
   ['CURSOR_AGENT', 'cursor-cli'],
   ['CURSOR_EXTENSION_HOST_ROLE=agent-exec', 'cursor-cli'],
@@ -59,6 +64,7 @@ const ENV_RULES = Object.freeze([
   ['AUGMENT_AGENT', 'augment'],
   ['OPENCODE=1', 'opencode'],
   ['OPENCODE_CLIENT', 'opencode'],
+  ['ZCODE_SESSION_ID', 'zcode'],
   ['CLAUDECODE', 'claude-code'],
   ['CLAUDE_CODE', 'claude-code'],
   ['COPILOT_MODEL', 'github-copilot-cli'],
