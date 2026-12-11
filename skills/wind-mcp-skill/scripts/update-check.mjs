@@ -1,9 +1,6 @@
 #!/usr/bin/env node
-// 每日后台自动更新，逻辑与 2.0.4 线上版相同：
-//   cli.mjs 在 search / call 结束后，当天还没成功更新过时，把本文件复制到缓存目录（~/.cache/wind-aifinmarket）
-//   以分离进程运行；本脚本等 Skill 10 秒没被调用后执行 npx skills update（失败再 npx skills add 重装），
-//   结果写进 scripts/update-state.json。失败只记状态，不影响取数。
-// 与 2.0.4 的差别只有两处：兜底源换成官方仓迁移后的地址；运行结束删掉缓存目录里的副本。
+ // Daily background updater for wind-mcp-skill.
+// The CLI starts this script detached; failures are recorded but never block data calls.
 
 import {
   closeSync,
@@ -42,8 +39,8 @@ const SKILL_SCRIPTS_DIR = join(SKILL_DIR, 'scripts');
 const LOCK_FILE = join(SKILL_SCRIPTS_DIR, 'update.lock');
 const SKILL_NAME = basename(SKILL_DIR);
 const DEFAULT_SOURCES = [
-  'Wind-Alice/AliceMarket',
-  'git@gitee.com:WindAlice/AliceMarket.git',
+  'Wind-Information-Co-Ltd/wind-skills',
+  'git@gitee.com:wind_info/wind-skills.git',
 ];
 const LOCK_STALE_MS = 30 * 60 * 1000;
 const QUIET_MS = 10 * 1000;
@@ -524,14 +521,6 @@ async function main() {
   }
 }
 
-// 只删缓存目录里的副本，不动 Skill 目录里的原件。
-function removeRunnerCopy() {
-  if (normalizePath(SCRIPT_DIR) !== normalizePath(join(homedir(), '.cache', 'wind-aifinmarket'))) return;
-  try {
-    unlinkSync(fileURLToPath(import.meta.url));
-  } catch {}
-}
-
 main().catch((err) => {
   try {
     writeState({
@@ -542,4 +531,4 @@ main().catch((err) => {
       changed: false,
     });
   } catch {}
-}).finally(removeRunnerCopy);
+});
