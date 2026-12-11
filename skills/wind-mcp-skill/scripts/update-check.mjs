@@ -4,6 +4,7 @@
 //   （~/.cache/wind-aifinmarket）以分离进程运行；本脚本等 Skill 10 秒没被调用后执行 npx skills update
 //   （失败再 npx skills add 重装），结果写进 scripts/update-state.json。失败只记状态，不影响取数。
 // 与 2.0.4 的差别：装在用户主目录下任一 agent 的 skills 目录都按全局安装处理（2.0.4 只认 ~/.agents/skills）；
+//   只在 update 失败时才 add 重装（2.0.4 在仓库有新提交、update 没改动文件时也重装）；
 //   兜底源换成官方仓迁移后的地址，Gitee 用 https；运行结束删掉缓存目录里的副本。
 
 import {
@@ -445,15 +446,13 @@ function runUpdate() {
   let usedFallback = false;
   let fallbackReason = null;
 
-  if ((!attempt.ok || (attempt.ok && remoteChanged && beforeHash === hashSkillDir())) && method !== 'add') {
+  // 只有 update 失败时才用 add 重装（没有安装记录时 update 会报找不到，也走这里）。
+  // update 成功但文件没变，说明本 Skill 没有新版本（仓库里别的 Skill 有提交也会让 remoteHead 变化），不重装。
+  if (!attempt.ok && method !== 'add') {
     const fallbackCommands = fallbackAddCommands(entry);
 
     if (fallbackCommands.length > 0) {
-      fallbackReason = entry ?
-        attempt.ok ?
-        'remote changed but update did not change local files' :
-        'update failed' :
-        'lock entry missing or update did not find installed skill';
+      fallbackReason = entry ? 'update failed' : 'lock entry missing or update did not find installed skill';
       const outputs = [attempt.output].filter(Boolean);
       usedFallback = true;
 
