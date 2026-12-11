@@ -153,11 +153,24 @@ function getApiKey() {
 
 // 把文本里出现的当前 API Key 换成脱敏形式。cli.mjs 输出任何内容前都经过这里，
 // 保证 Wind 报错正文、回显等任何字段都不会把完整 Key 带到输出里。
+// 不论 Key 多长都替换。Key 可能含 \ 和 "，在 JSON 里会被转义：Wind 返回的 JSON 文本里转义一次，
+// 再被本 CLI 放进报错 JSON 时又转义一次。所以原样、转义一次、转义两次三种写法都要找，
+// 每种写法换成同样转义过的脱敏值，替换后的输出仍是合法 JSON。
+const jsonEscape = (s) => JSON.stringify(s).slice(1, -1);
+
 export function redactKey(text) {
   if (typeof text !== 'string') return text;
   const key = resolveCredential()?.key;
-  if (!key || key.length < 8) return text;
-  return text.split(key).join(maskKey(key));
+  if (!key) return text;
+  const pairs = [[key, maskKey(key)]];
+  for (let level = 1; level < 3; level++) {
+    const [variant, masked] = pairs[level - 1];
+    pairs.push([jsonEscape(variant), jsonEscape(masked)]);
+  }
+  // 转义层数多的先换，免得较短的写法先命中较长写法的一部分。
+  let out = text;
+  for (const [variant, masked] of pairs.reverse()) out = out.split(variant).join(masked);
+  return out;
 }
 
 // writeFileSync 的 mode 只在新建文件时生效；文件已存在时要显式收紧成仅本人可读写。
