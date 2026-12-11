@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process';
 
 // ------------------------------ 基本信息 ------------------------------
 
-export const SKILL_VERSION = '4.0.3';
+export const SKILL_VERSION = '4.0.0';
 // Skill 根目录：scripts/ 的上一级。
 export const SKILL_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 
