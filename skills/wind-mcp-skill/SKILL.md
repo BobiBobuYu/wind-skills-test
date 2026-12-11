@@ -90,3 +90,4 @@ node scripts/cli.mjs call stock_get_realtime_analysis '{"windCode":"600519.SH"}'
 - **API Key**：有没有配置 Key，以实际调用的结果为准。报 `AUTH_ERROR` 时，运行 `node scripts/cli.mjs open-portal`，它会在浏览器打开用户页面，打不开时输出里有网址，把网址发给用户；请用户登录后复制 API Key，用户提供后，运行 `node scripts/cli.mjs setup-key <KEY>` 写入，再重试原命令。回答里不展示完整的 Key。
 - **异常值**：返回 0 或明显不合理的值（如国债收益率为 0）时，照实给出，并说明该值可能未取到有效数据，不要当作真实数值解读；单位、量级没标注时，照原值给出并说明未标注，不自行换算。
 - **长输出**：结果很长时，宿主可能把输出存成文件、只显示开头一段，读完整个文件再作答。
+- **自动更新**：本 Skill 会自动更新。每天第一次 search 或 call 之后，CLI 在后台运行 `npx skills update wind-mcp-skill` 检查更新；没能更新时，从安装来源或官方仓库（GitHub `Wind-Alice/AliceMarket`、Gitee `WindAlice/AliceMarket`）下载，版本不低于当前才替换本目录，`config.json` 保留。一天最多成功更新一次，失败后隔 6 小时再试，不影响取数。设置环境变量 `WIND_SKILL_AUTO_UPDATE=0` 可关闭。需要立即更新时（如用户要求，或报错说明需要新版本），由你判断后运行 `npx skills update wind-mcp-skill -g`；装在项目里的，在项目根目录运行，并去掉 `-g`。
