@@ -1,20 +1,26 @@
 #!/usr/bin/env node
-// 每日后台自动更新，主体逻辑与 2.0.4 线上版相同：
-//   cli.mjs 在 search / call 结束后，当天还没成功更新过、且不在失败后的冷却期内时，把本文件复制到缓存目录
-//   （~/.cache/wind-aifinmarket）以分离进程运行；本脚本等 Skill 10 秒没被调用后执行 npx skills update
-//   （失败再 npx skills add 重装），结果写进 scripts/update-state.json。失败只记状态，不影响取数。
-// 与 2.0.4 的差别：装在用户主目录下任一 agent 的 skills 目录都按全局安装处理（2.0.4 只认 ~/.agents/skills）；
-//   只在 update 失败时才 add 重装（2.0.4 在仓库有新提交、update 没改动文件时也重装）；
-//   不再记录和比较远端提交（不需要 git），状态只记命令是否成功、文件是否变化；
-//   锁文件创建后即关闭，不持有句柄；兜底源换成官方仓迁移后的地址，Gitee 用 https；运行结束删掉缓存目录里的副本。
+// 每日后台自动更新。cli.mjs 在 search / call 结束后，当天还没成功更新过、且不在失败后的冷却期内时，
+// 把本文件复制到缓存目录（~/.cache/wind-aifinmarket）以分离进程运行；本脚本等 Skill 10 秒没被调用后：
+//   1. 执行 npx skills update：按安装记录更新，装回原来的 agent 目录。
+//   2. update 没做成（报失败、找不到本 Skill、或「cannot be checked automatically」，如本地文件夹来源）时，
+//      依次用安装记录的来源、官方 GitHub、官方 Gitee（https）：让 npx skills add --copy 把包下载到临时目录，
+//      检查完整后覆盖到本 Skill 所在目录（保留 config.json 和运行时文件，删掉新版没有的文件）。
+//      不直接 npx skills add 到用户目录：它会按当前运行的 agent 选目录，可能装到别处，原目录仍是旧版。
+// 结果写进 scripts/update-state.json，只记实际发生的事：命令是否成功、Skill 文件是否变化。失败不影响取数。
+// 全局 / 项目：Skill 目录往上三级是用户主目录即全局安装（~/.agents/skills、~/.claude/skills、~/.workbuddy/skills 等）。
+// 锁文件创建后即关闭，不持有句柄（Windows 上持有句柄时安装器删目录会让它卡在等待删除，读它报 EPERM）。
 
 import {
   closeSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -26,11 +32,13 @@ import {
   spawnSync
 } from 'node:child_process';
 import {
-  homedir
+  homedir,
+  tmpdir
 } from 'node:os';
 import {
   basename,
   dirname,
+  isAbsolute,
   join,
   resolve
 } from 'node:path';
@@ -80,12 +88,6 @@ function uniquePaths(paths) {
   }
 
   return result;
-}
-
-function updateCommand() {
-  const command = ['npx', 'skills', 'update', SKILL_NAME, '-y'];
-  if (updateScope() === 'global') command.push('-g');
-  return command;
 }
 
 function projectLockCandidates() {
@@ -151,15 +153,8 @@ function readLockEntry() {
   return readLockInfo().entry;
 }
 
-function isGiteeSource(entry) {
-  const values = [entry?.sourceType, entry?.source, entry?.sourceUrl]
-    .filter(Boolean)
-    .map((value) => String(value).toLowerCase());
-
-  return values.some((value) => value.includes('gitee'));
-}
-
-function sourceUrl(entry) {
+// 安装记录里的来源地址。本地文件夹来源在项目安装记录里是相对路径，按安装记录所在目录解析。
+function sourceUrl(entry, lockFile) {
   if (!entry) return null;
   if (entry.sourceUrl) return entry.sourceUrl;
 
@@ -167,69 +162,32 @@ function sourceUrl(entry) {
     return `https://github.com/${entry.source}.git`;
   }
 
-  if (
-    (entry.sourceType === 'gitee' || entry.sourceType === 'git') &&
-    /^[^/\s]+\/[^/\s]+$/.test(entry.source || '')
-  ) {
+  if ((entry.sourceType === 'gitee' || entry.sourceType === 'git') && /^[^/\s]+\/[^/\s]+$/.test(entry.source || '')) {
     return `https://gitee.com/${entry.source}.git`;
+  }
+
+  if (entry.sourceType === 'local' && entry.source && !isAbsolute(entry.source) && lockFile) {
+    return resolve(dirname(lockFile), entry.source);
   }
 
   return entry.source || null;
 }
 
-function updateEnv() {
-  return {
-    ...process.env
-  };
-}
-
-function addCommandForSource(source) {
-  if (!source) return null;
-
-  const command = ['npx', 'skills', 'add', source, '--skill', SKILL_NAME, '-y'];
-  if (updateScope() === 'global') command.push('-g');
-  return command;
-}
-
-function addCommand(entry) {
-  return addCommandForSource(sourceUrl(entry));
-}
-
-function fallbackAddCommands(entry) {
-  const sources = [sourceUrl(entry), ...DEFAULT_SOURCES];
+// 兜底下载用的来源：安装记录的来源（有的话）在前，官方 GitHub、Gitee 在后，去重。
+function fallbackSources(lock) {
   const seen = new Set();
-
-  return sources
-    .filter(Boolean)
-    .filter((source) => {
-      const key = String(source).toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .map(addCommandForSource)
-    .filter(Boolean);
+  return [sourceUrl(lock.entry, lock.file), ...DEFAULT_SOURCES].filter((source) => {
+    if (!source) return false;
+    const key = String(source).toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-function commandForUpdate() {
-  const entry = readLockEntry();
-
-  if (isGiteeSource(entry)) {
-    const command = addCommand(entry);
-    if (command) {
-      return {
-        command,
-        method: 'add',
-        sourceType: entry?.sourceType || null,
-      };
-    }
-  }
-
-  return {
-    command: updateCommand(),
-    method: 'update',
-    sourceType: entry?.sourceType || null,
-  };
+// 只下载：在临时目录里按项目安装、只装给 universal（.agents/skills）、复制而不是软链。
+function downloadCommand(source) {
+  return ['npx', 'skills', 'add', source, '--skill', SKILL_NAME, '-y', '--copy', '-a', 'universal'];
 }
 
 function updateStateFile() {
@@ -314,11 +272,6 @@ function releaseLock() {
 }
 
 function writeState(patch) {
-  const {
-    command,
-    method,
-    sourceType
-  } = commandForUpdate();
   const lock = readLockInfo();
   const stateFile = updateStateFile();
   const state = {
@@ -326,9 +279,7 @@ function writeState(patch) {
     scope: updateScope(),
     lockFile: lock.file,
     lockFound: Boolean(lock.entry),
-    command: command.join(' '),
-    method,
-    sourceType,
+    sourceType: lock.entry?.sourceType || null,
     updatedAt: new Date().toISOString(),
     ...patch,
   };
@@ -387,89 +338,117 @@ function hashSkillDir() {
   return hash.digest('hex');
 }
 
-function runSkillCommand(command, method) {
-  const cwd = updateScope() === 'global' ? homedir() : projectRoot();
+// Windows 经 cmd.exe 执行时把命令拼成一行：含空格或引号的参数（如带空格的本地路径）用双引号包起来。
+function quoteForCmd(arg) {
+  return /[\s"]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg;
+}
+
+// npx skills 退出码 0 也可能什么都没做：输出里有失败、找不到本 Skill、无法自动检查（本地文件夹等来源）时都算没做成。
+const NOT_DONE_OUTPUT = /failed to (update|add|install)|No installed skills found matching|cannot be checked automatically/i;
+
+function runSkillCommand(command, cwd) {
   const isWin = process.platform === 'win32';
   const bin = isWin ? 'cmd.exe' : 'npx';
-  const args = isWin ? ['/d', '/s', '/c', command.join(' ')] : command.slice(1);
+  const args = isWin ? ['/d', '/s', '/c', command.map(quoteForCmd).join(' ')] : command.slice(1);
   const result = spawnSync(bin, args, {
     cwd,
     encoding: 'utf8',
-    env: updateEnv(),
+    env: process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 10 * 60 * 1000,
     windowsHide: true,
   });
   const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
-  const failedByOutput =
-    /failed to (update|add|install)|No installed skills found matching/i.test(output);
-
+  const notDone = NOT_DONE_OUTPUT.test(output);
+  const ok = result.status === 0 && !notDone;
   return {
     command,
-    method,
-    result,
+    exitCode: result.status,
     output,
-    ok: result.status === 0 && !failedByOutput,
-    error: result.error ?
-      String(result.error.message || result.error) :
-      failedByOutput ?
-      `npx skills ${method} reported failure` :
-      null,
+    ok,
+    error: ok ? null : result.error ? String(result.error.message || result.error)
+      : notDone ? 'npx skills reported failure or did not update this skill' : `npx skills exited with ${result.status}`,
   };
 }
 
+// 用下载好的包覆盖本 Skill 所在目录：先删掉新版里没有的文件和目录，再复制新文件。
+// 保留 config.json 和运行时文件。目录是软链时写到它指向的真实目录（同一份被各 agent 共用）。
+function replaceSkillFiles(fromDir) {
+  const target = realpathSync(SKILL_DIR);
+
+  function prune(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      const rel = full.slice(target.length + 1).replace(/\\/g, '/');
+      if (RUNTIME_FILES.has(rel)) continue;
+      if (!existsSync(join(fromDir, rel))) rmSync(full, { recursive: true, force: true });
+      else if (entry.isDirectory()) prune(full);
+    }
+  }
+
+  prune(target);
+  cpSync(fromDir, target, { recursive: true, force: true });
+}
+
+// 兜底：从一个来源下载到临时目录，包完整才覆盖。返回值和 runSkillCommand 一样，另带 source。
+function replaceFromSource(source) {
+  const tmp = mkdtempSync(join(tmpdir(), 'wind-skill-update-'));
+  try {
+    const run = runSkillCommand(downloadCommand(source), tmp);
+    if (!run.ok) return { ...run, source };
+    const pkg = join(tmp, '.agents', 'skills', SKILL_NAME);
+    if (!existsSync(join(pkg, 'SKILL.md')) || !existsSync(join(pkg, 'scripts', 'cli.mjs'))) {
+      return { ...run, source, ok: false, error: `downloaded package is incomplete: ${pkg}` };
+    }
+    replaceSkillFiles(pkg);
+    return { ...run, source };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 function runUpdate() {
-  const entry = readLockEntry();
-  const {
-    command,
-    method,
-    sourceType
-  } = commandForUpdate();
+  const lock = readLockInfo();
+  const scopeCwd = updateScope() === 'global' ? homedir() : projectRoot();
   const beforeHash = safeHashSkillDir();
-  let attempt = runSkillCommand(command, method);
-  let usedFallback = false;
+  const outputs = [];
+
+  const updateCmd = ['npx', 'skills', 'update', SKILL_NAME, '-y'];
+  if (updateScope() === 'global') updateCmd.push('-g');
+  let attempt = runSkillCommand(updateCmd, scopeCwd);
+  outputs.push(attempt.output);
+  let method = 'update';
   let fallbackReason = null;
+  let source = null;
 
-  // 只有 update 失败时才用 add 重装（没有安装记录时 update 会报找不到，也走这里）。
-  // update 成功但文件没变，说明本 Skill 没有新版本，不重装。
-  if (!attempt.ok && method !== 'add') {
-    const fallbackCommands = fallbackAddCommands(entry);
-
-    if (fallbackCommands.length > 0) {
-      fallbackReason = entry ? 'update failed' : 'lock entry missing or update did not find installed skill';
-      const outputs = [attempt.output].filter(Boolean);
-      usedFallback = true;
-
-      for (const fallbackCommand of fallbackCommands) {
-        const fallback = runSkillCommand(fallbackCommand, 'add');
-        outputs.push(fallback.output);
-        attempt = {
-          ...fallback,
-          output: outputs.filter(Boolean).join('\n\n--- fallback: npx skills add ---\n\n'),
-          error: fallback.ok ? null : fallback.error || attempt.error,
-        };
-        if (fallback.ok) break;
-      }
+  // update 成功（含「已是最新」）就结束；没做成才从来源下载覆盖。
+  if (!attempt.ok) {
+    fallbackReason = lock.entry ? 'update did not update this skill' : 'lock entry missing';
+    method = 'replace';
+    for (const candidate of fallbackSources(lock)) {
+      attempt = replaceFromSource(candidate);
+      outputs.push(`--- replace from ${candidate} ---\n${attempt.output}`);
+      source = candidate;
+      if (attempt.ok) break;
     }
   }
 
   const afterHash = safeHashSkillDir();
-
   writeState({
     status: attempt.ok ? 'success' : 'failed',
     finishedAt: new Date().toISOString(),
-    exitCode: attempt.result.status,
-    method: attempt.method,
-    usedFallback,
+    exitCode: attempt.exitCode ?? null,
+    method,
+    usedFallback: method === 'replace',
     fallbackReason,
-    sourceType,
+    source,
     command: attempt.command.join(' '),
     error: attempt.error,
     // 状态只记实际发生的事：命令是否成功、Skill 文件是否变化（读不了目录时为 null）。
     changed: beforeHash && afterHash ? beforeHash !== afterHash : null,
     beforeHash,
     afterHash,
-    output: attempt.output.slice(-2000),
+    output: outputs.filter(Boolean).join('\n\n').slice(-2000),
   });
 }
 
