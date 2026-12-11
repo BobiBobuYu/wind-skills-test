@@ -246,4 +246,3 @@ export function resolveUserAgent({ env = process.env, detect = detectAgent, fall
   }
   return detected === 'unknown' ? fallback : detected;
 }
-// keyup-marker
